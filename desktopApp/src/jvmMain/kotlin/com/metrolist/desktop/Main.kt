@@ -1361,8 +1361,9 @@ private fun runDesktopApp(args: Array<String>) {
         }
 
         val appTitle = if (BuildConfig.DEBUG) "Metrolist Debug" else "Metrolist"
+        val currentTrack = if (backendReady) PlayerState.currentTrack else null
         val windowTitle =
-            PlayerState.currentTrack?.takeIf { it.title.isNotBlank() }?.let { track ->
+            currentTrack?.takeIf { it.title.isNotBlank() }?.let { track ->
                 val artists = track.artists.joinToString { it.displayName }
                 if (artists.isBlank()) track.title else stringResource(Res.string.window_title_now_playing, track.title, artists)
             } ?: appTitle
