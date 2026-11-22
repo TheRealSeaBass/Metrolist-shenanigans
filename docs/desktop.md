@@ -50,6 +50,8 @@ On macOS, Metrolist uses Compose Multiplatform's stock `Tray` backed by OpenJDK'
 
 The tray menu toggles miniplayer visibility independently of the main window. Closing the main window to the tray does not stop miniplayer controls.
 
+After the main window has been hidden to the tray for 30 seconds, the image memory cache and Skia caches are cleared, a concurrent garbage collection lets G1 shrink the heap, and the native allocator is trimmed. On Linux with the X11 backend the hidden window is also disposed, which releases its composition, Skia surface and GL context; showing it again recreates the window with the same geometry and screen, while screen-local state such as scroll positions starts fresh. Windows and macOS keep the hidden window, because taskbar, SMTC and menu bar integrations are bound to it, and a pure Wayland window stays open with only its caches released.
+
 ## Linux audio setup
 
 Desktop uses bundled FFmpeg to decode audio and Java Sound to send PCM through ALSA. Automatic output selection tries named `default`, `pipewire` and `pulse` mixers when the host exposes them. Java Sound's default line is used only when none of those system routes is listed, which supports ALSA devices with other mixer names without bypassing an available system route through a hardware or loopback output.

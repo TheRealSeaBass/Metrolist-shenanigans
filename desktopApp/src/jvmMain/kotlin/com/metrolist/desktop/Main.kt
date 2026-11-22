@@ -1366,6 +1366,23 @@ private fun runDesktopApp(args: Array<String>) {
                 val artists = track.artists.joinToString { it.displayName }
                 if (artists.isBlank()) track.title else stringResource(Res.string.window_title_now_playing, track.title, artists)
             } ?: appTitle
+
+        if (integrationsReady && Settings.shared.desktopOnboardingComplete) {
+            MiniplayerWindow()
+        }
+
+        // System tray icon (stock Compose Tray on macOS, ComposeNativeTray on Linux/Windows)
+        if (integrationsReady) {
+            with(ComposeTrayManager) {
+                TrayIcon()
+            }
+        }
+
+        if (!ComposeTrayManager.mainWindowComposed) {
+            LaunchedEffect(Unit) { ComposeTrayManager.releaseMemory() }
+            return@desktopApplication
+        }
+
         DesktopWindow(
             onCloseRequest = { minimizeToTrayOrClose() },
             title = windowTitle,
@@ -1719,17 +1736,6 @@ private fun runDesktopApp(args: Array<String>) {
                         }
                     }
                 }
-            }
-        }
-
-        if (integrationsReady && Settings.shared.desktopOnboardingComplete) {
-            MiniplayerWindow()
-        }
-
-        // System tray icon (stock Compose Tray on macOS, ComposeNativeTray on Linux/Windows)
-        if (integrationsReady) {
-            with(ComposeTrayManager) {
-                TrayIcon()
             }
         }
     }
