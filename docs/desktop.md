@@ -116,6 +116,8 @@ Disable Wayland scale fix bypasses Linux's automatic scale probes and per-window
 
 X11 detection leaves automatic AWT scaling intact so saved window sizes, minimum sizes and fixed-size dialogs keep their native geometry. The user's density preset multiplies the toolkit density.
 
+In Wayland sessions AWT runs at a scale of 1 and Compose applies the detected density, so the main window and fixed-size dialogs multiply their sizes by the startup scale and the main window saves its size divided by it. A window moved to an output with another scale keeps its pixel size while its content follows the new density.
+
 ## Scrolling
 
 Desktop scroll containers use Compose Foundation's built-in wheel animation. Startup leaves `compose.scrolling.smooth.enabled` at its enabled default, including on Windows. The shared carousel modifier lets the container handle wheel input, so lists, rows, grids and scroll pages share Foundation's tick accumulation and precise-input handling. Foundation also settles carousel and pager snapping after wheel input. Android uses its own wheel handler and settling delay.

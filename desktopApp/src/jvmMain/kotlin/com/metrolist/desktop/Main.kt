@@ -278,6 +278,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.imageio.ImageIO
 import javax.swing.JOptionPane
 import javax.swing.SwingUtilities
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import java.awt.Color as AwtColor
 
@@ -1194,6 +1195,7 @@ private fun runDesktopApp(args: Array<String>) {
         }
         val savedWidth = Settings.shared.savedWidth
         val savedHeight = Settings.shared.savedHeight
+        val geometryScale = remember { WaylandScale.windowGeometryScale() }
 
         val windowPlacement =
             remember {
@@ -1215,7 +1217,7 @@ private fun runDesktopApp(args: Array<String>) {
             rememberWindowState(
                 placement = windowPlacement,
                 position = savedPosition?.let { WindowPosition(it.x.dp, it.y.dp) } ?: WindowPosition(Alignment.Center),
-                size = DpSize(savedWidth.coerceAtLeast(800).dp, savedHeight.coerceAtLeast(500).dp),
+                size = DpSize(savedWidth.coerceAtLeast(800).dp * geometryScale, savedHeight.coerceAtLeast(500).dp * geometryScale),
             )
 
         var lastFloatingSize by remember { mutableStateOf(windowState.size) }
@@ -1228,8 +1230,8 @@ private fun runDesktopApp(args: Array<String>) {
         }
         DisposableEffect(windowState) {
             onDispose {
-                Settings.shared.savedWidth = lastFloatingSize.width.value.toInt()
-                Settings.shared.savedHeight = lastFloatingSize.height.value.toInt()
+                Settings.shared.savedWidth = (lastFloatingSize.width.value / geometryScale).roundToInt()
+                Settings.shared.savedHeight = (lastFloatingSize.height.value / geometryScale).roundToInt()
                 (lastFloatingPosition as? WindowPosition.Absolute)?.let {
                     Settings.shared.desktopWindowPosition = "${it.x.value.toInt()},${it.y.value.toInt()}"
                 }

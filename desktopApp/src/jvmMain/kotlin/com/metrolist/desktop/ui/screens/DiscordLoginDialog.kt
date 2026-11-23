@@ -25,7 +25,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.AwtWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.rememberDialogState
 import com.metrolist.desktop.auth.DesktopDiscordLogin
 import com.metrolist.desktop.auth.DiscordLoginNavigation
 import com.metrolist.desktop.auth.registerDesktopDiscordCallback
@@ -33,6 +32,7 @@ import com.metrolist.desktop.ui.DesktopDensityProvider
 import com.metrolist.desktop.ui.components.WebViewAvailabilityLoading
 import com.metrolist.desktop.ui.components.WebViewUnavailableContent
 import com.metrolist.desktop.ui.components.rememberLinuxWebKitAvailable
+import com.metrolist.desktop.ui.rememberScaledDialogState
 import com.metrolist.desktop.utils.WaylandScale
 import com.metrolist.desktop.utils.prepareDesktopWebViewDataDirectory
 import com.metrolist.desktop.web.LinuxWebViewCanvas
@@ -159,7 +159,7 @@ private fun EmbeddedDiscordLoginDialog(
     DesktopDialogWindow(
         onCloseRequest = onDismissRequest,
         title = stringResource(Res.string.sign_in_discord),
-        state = rememberDialogState(width = 600.dp, height = 700.dp),
+        state = rememberScaledDialogState(width = 600.dp, height = 700.dp),
         visible = true,
     ) {
         ClearWindowContentOnDispose(awtDialog)

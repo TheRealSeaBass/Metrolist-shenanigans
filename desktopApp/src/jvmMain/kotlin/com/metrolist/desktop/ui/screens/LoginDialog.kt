@@ -37,12 +37,12 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.rememberDialogState
 import com.metrolist.desktop.auth.readWindowsLoginHelperOutput
 import com.metrolist.desktop.ui.DesktopDensityProvider
 import com.metrolist.desktop.ui.components.WebViewAvailabilityLoading
 import com.metrolist.desktop.ui.components.WebViewUnavailableContent
 import com.metrolist.desktop.ui.components.rememberLinuxWebKitAvailable
+import com.metrolist.desktop.ui.rememberScaledDialogState
 import com.metrolist.desktop.utils.prepareDesktopWebViewDataDirectory
 import com.metrolist.desktop.web.DesktopBrowser
 import com.metrolist.desktop.web.rememberDesktopBrowser
@@ -174,7 +174,7 @@ fun LoginDialog(
             } else {
                 stringResource(Res.string.sign_in_youtube_music)
             },
-        state = rememberDialogState(width = 600.dp, height = 700.dp),
+        state = rememberScaledDialogState(width = 600.dp, height = 700.dp),
         visible = true,
     ) {
         ClearWindowContentOnDispose(awtDialog)
@@ -841,7 +841,7 @@ private fun WebViewPromptWindow(
     DesktopDialogWindow(
         onCloseRequest = onCloseRequest,
         title = title,
-        state = rememberDialogState(width = 480.dp, height = height),
+        state = rememberScaledDialogState(width = 480.dp, height = height),
         onPreviewKeyEvent = { event ->
             if (event.key == Key.Escape && event.type == KeyEventType.KeyDown) {
                 onCloseRequest()
