@@ -55,6 +55,7 @@ import com.metrolist.shared.constants.CanvasEnabledSourcesKey
 import com.metrolist.shared.constants.CastEnabledKey
 import com.metrolist.shared.constants.ClassicRecommendationsKey
 import com.metrolist.shared.constants.CollectionCoversKey
+import com.metrolist.shared.constants.CrossfadeAutomixKey
 import com.metrolist.shared.constants.CrossfadeCurveKey
 import com.metrolist.shared.constants.DatabaseLikesRecoveryVersionKey
 import com.metrolist.shared.constants.DefaultOpenTabKey
@@ -465,6 +466,7 @@ class Settings(
     var crossfadeDuration by preference(10f)
     var crossfadeGapless by preference(true)
     var crossfadeCurve by preference(CrossfadeCurveKey, CrossfadeCurve.S_CURVE)
+    var crossfadeAutomix by preference(CrossfadeAutomixKey, false)
     var sponsorBlockEnabled by preference(SponsorBlockEnabledKey, false)
     var skipSilence by preference(false)
     var skipSilenceInstant by preference(false)

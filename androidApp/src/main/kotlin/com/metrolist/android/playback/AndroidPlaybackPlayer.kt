@@ -4,6 +4,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import com.metrolist.shared.deviceconnect.DcLocalPlaybackState
 import com.metrolist.shared.model.SongItem
+import com.metrolist.shared.playback.AutomixTail
 import com.metrolist.shared.playback.MusicQueueSnapshot
 import com.metrolist.shared.playback.MusicQueueState
 import com.metrolist.shared.playback.PlaybackFailure
@@ -276,6 +277,15 @@ interface AndroidPlaybackPlayer {
     ): Boolean
 
     fun cancelNext()
+
+    fun automixBodyDb(): Float? = null
+
+    fun scanAutomixTail(
+        resource: PlaybackResource,
+        fromMs: Long,
+        bodyDb: Float?,
+        isActive: () -> Boolean,
+    ): AutomixTail? = null
 
     fun invalidateActiveStreamForNetworkChange()
 

@@ -254,6 +254,18 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 settings.crossfadeEnabled = it
                 host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
             }
+            if (host.platform != SettingsPlatform.IOS) {
+                switch(
+                    id = "crossfadeAutomix",
+                    title = stringResource(Res.string.crossfade_automix),
+                    description = stringResource(Res.string.crossfade_automix_desc),
+                    checked = settings.crossfadeAutomix,
+                    enabled = settings.crossfadeEnabled,
+                ) {
+                    settings.crossfadeAutomix = it
+                    host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
+                }
+            }
             inlineSlider(
                 id = "crossfadeDuration",
                 title = stringResource(Res.string.crossfade_duration),

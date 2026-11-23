@@ -7,6 +7,9 @@ import com.metrolist.shared.equalizer.EqualizerProfiles
 import com.metrolist.shared.equalizer.MAX_AUDIO_BOOST_DB
 import com.metrolist.shared.equalizer.MIN_AUDIO_PREAMP_DB
 import com.metrolist.shared.equalizer.ParametricEqualizer
+import com.metrolist.shared.playback.AUTOMIX_MAX_LEADING_TRIM_MS
+import com.metrolist.shared.playback.AUTOMIX_SILENCE_PEAK
+import com.metrolist.shared.playback.AutomixLevelMeter
 import com.metrolist.shared.playback.normalizationBoostPcm16
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
@@ -15,6 +18,7 @@ import java.util.ArrayDeque
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.FloatControl
 import javax.sound.sampled.SourceDataLine
+import kotlin.math.abs
 import kotlin.math.log10
 
 private data class RenderedAudioChunk(
@@ -97,6 +101,18 @@ class AudioRenderer internal constructor(
     private val equalizer = ParametricEqualizer(sampleRate, channelCount)
     private val positionClock = AudioPositionClock(audioFormat.sampleRate)
     private val silenceSkipper = PcmSilenceSkipper(sampleRate, channelCount)
+    private val automixMeter = AutomixLevelMeter(sampleRate, channelCount)
+    private var leadingSilenceTrim = false
+    private var leadingTrimmedFrames = 0L
+
+    fun automixBodyDb(): Float? = automixMeter.bodyDb()
+
+    fun trimLeadingSilence() {
+        synchronized(safeLock) {
+            leadingSilenceTrim = true
+            leadingTrimmedFrames = 0L
+        }
+    }
 
     fun isLongSilence(): Boolean =
         synchronized(safeLock) {
@@ -123,10 +139,13 @@ class AudioRenderer internal constructor(
                 if (closed) return
                 if (!isCurrent()) return
                 reopenOutputLineIfClosed()
+                val source = if (leadingSilenceTrim) trimLeadingSilenceLocked(data) else data
+                if (source.isEmpty()) return
+                meterLocked(source)
                 val current = configuration()
                 equalizer.update(current.profile)
                 val boostDb = current.preampDb.coerceIn(MIN_AUDIO_PREAMP_DB, MAX_AUDIO_BOOST_DB)
-                val equalized = equalize(data, boostDb)
+                val equalized = equalize(source, boostDb)
                 val (enabled, instant) = silenceSettings()
                 val input = silenceSkipper.process(equalized, enabled, instant, positionClock::skipSilence)
                 val chunks =
@@ -164,6 +183,40 @@ class AudioRenderer internal constructor(
         for (chunk in output) {
             if (!writeOutput(chunk.data, generation, chunk.playbackSpeed, isCurrent)) return
         }
+    }
+
+    private fun trimLeadingSilenceLocked(data: ByteArray): ByteArray {
+        val frameBytes = audioFormat.frameSize
+        var offset = 0
+        while (offset + frameBytes <= data.size) {
+            var peak = 0
+            for (channel in 0 until channelCount) {
+                val index = offset + channel * 2
+                peak = maxOf(peak, abs((data[index].toInt() and 0xFF) or (data[index + 1].toInt() shl 8)))
+            }
+            if (peak > AUTOMIX_SILENCE_PEAK) break
+            offset += frameBytes
+        }
+        val frames = offset / frameBytes
+        if (frames > 0) {
+            positionClock.skipSilence(silenceSkipper.outputFrames, frames.toLong())
+            leadingTrimmedFrames += frames
+        }
+        if (offset < data.size || leadingTrimmedFrames * 1_000L >= AUTOMIX_MAX_LEADING_TRIM_MS * sampleRate) {
+            leadingSilenceTrim = false
+        }
+        return if (offset == 0) data else data.copyOfRange(offset, data.size)
+    }
+
+    private fun meterLocked(data: ByteArray) {
+        var sumSquares = 0.0
+        var index = 0
+        while (index + 1 < data.size) {
+            val sample = (data[index].toInt() and 0xFF) or (data[index + 1].toInt() shl 8)
+            sumSquares += (sample * sample).toDouble()
+            index += 2
+        }
+        automixMeter.addPcm16(sumSquares, data.size / 2)
     }
 
     private fun writeOutput(
@@ -559,6 +612,7 @@ class AudioRenderer internal constructor(
             tempoProcessor = null
             equalizer.reset()
             silenceSkipper.reset()
+            leadingSilenceTrim = false
             if (line.isOpen) {
                 line.flush()
             }

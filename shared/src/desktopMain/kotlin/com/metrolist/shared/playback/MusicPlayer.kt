@@ -11,6 +11,7 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
 import com.metrolist.shared.playback.PlaybackFailureCategory
 import com.metrolist.shared.playback.PlaybackFailureClassifier
+import com.metrolist.shared.playback.ffmpeg.AudioDecoder
 import com.metrolist.shared.playback.ffmpeg.AudioPlayer
 import com.metrolist.shared.playback.ffmpeg.AudioPlayerFailureSource
 import com.metrolist.shared.playback.ffmpeg.AudioRenderer
@@ -1316,6 +1317,41 @@ class MusicPlayer(
 
     val nextPlayerPosition: Long
         get() = synchronized(playerLock) { nextPlayer?.getCurrentPosition() ?: 0L }
+
+    fun scanAutomixTail(isActive: () -> Boolean): AutomixTail? {
+        val durationMs = duration.value.takeIf { it > 0L } ?: return null
+        val resource = _currentPlaybackResource.value?.takeIf { it.isDirectFile && !it.isLive } ?: return null
+        val fromMs = (durationMs - AUTOMIX_TAIL_SCAN_MS).coerceAtLeast(0L)
+        val decoder = runCatching { resource.tailDecoder() }.getOrNull() ?: return null
+        return try {
+            if (fromMs > 0L) decoder.seekTo(fromMs, managePlaybackPosition = false)
+            val meter = AutomixTailMeter(decoder.sampleRate, decoder.audioChannels, fromMs)
+            while (isActive()) meter.addPcm16(decoder.readPCMFrame() ?: break)
+            if (isActive()) meter.tail(synchronized(playerLock) { audioPlayer }.automixBodyDb()) else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            decoder.close()
+        }
+    }
+
+    private fun PlaybackResource.tailDecoder(): AudioDecoder? {
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            return AudioDecoder(url, headers)
+        }
+        val mediaSize = contentLengthBytes?.takeIf { it > 0L } ?: return null
+        return AudioDecoder(
+            HttpRangeInputStream(httpClient = mediaHttpClient, url = url, requestHeaders = headers, mediaSize = mediaSize),
+            maximumDirectInputSize(),
+        )
+    }
+
+    fun trimNextLeadingSilence(token: PlaybackPreloadToken): Boolean =
+        synchronized(playerLock) {
+            if (!isPreloadedNextActive(token)) return false
+            nextPlayer?.trimLeadingSilence()
+            true
+        }
 
     fun isPreloadedNextActive(token: PlaybackPreloadToken): Boolean =
         synchronized(playerLock) {
