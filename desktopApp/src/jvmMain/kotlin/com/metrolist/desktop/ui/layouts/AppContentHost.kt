@@ -136,7 +136,11 @@ fun AppContentHost(
     LaunchedEffect(Unit) {
         PlayerState.listenTogetherPlaybackRequests.collect { pendingPlaybackRequest = it }
     }
-    LaunchedEffect(route) { LayoutUtils.syncContentState(route) }
+    var routeSynced by remember { mutableStateOf(false) }
+    LaunchedEffect(route) {
+        LayoutUtils.syncContentState(route, closeOverlays = routeSynced)
+        routeSynced = true
+    }
     val contentShape = RoundedCornerShape(16.dp)
     Box(
         modifier = modifier.background(colorScheme.surface, contentShape).clip(contentShape),
