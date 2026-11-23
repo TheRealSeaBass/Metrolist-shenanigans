@@ -2,7 +2,7 @@
 
 ## Equalizer and gain
 
-MetroEQ uses shared profiles and DSP under `shared`. Platform players apply those profiles through their PCM paths. Output volume carries attenuation and crossfade fades; do not apply crossfade gain before silence skipping or tempo processing.
+MetroEQ uses shared profiles and DSP under `shared`. Platform players apply those profiles through their PCM paths. Output volume carries attenuation and crossfade fades; do not apply crossfade gain before silence skipping or tempo processing. `playbackCrossfadeGains` shapes both fades from the Fade curve setting on every platform. S-curve, the default, eases each track in and out, and linear changes both gains at a constant rate. Both put each track at half amplitude at the midpoint, so unrelated songs dip about 3 dB there; equal power keeps the combined power constant instead.
 
 MetroEQ band gains and AutoEQ imports support -30 to +30 dB. The separate output preamp supports -12 to +12 dB. The graph shows the full band range plus preamp and holds its scale during a drag. Frequency edits stay within 20 Hz to 20 kHz, or the lower sample-rate ceiling, and stop at neighbouring bands. The editor lists bands by frequency while retaining their storage indices for reset and DSP history. Enabling MetroEQ retains the selected profile and live edits, or selects Flat when no profile is selected.
 

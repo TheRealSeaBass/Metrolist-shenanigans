@@ -1254,7 +1254,7 @@ class MusicPlayer internal constructor(
             } else {
                 0f
             }
-        val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress)
+        val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress, Settings.shared.crossfadeCurve)
         player.volume =
             playbackOutputGain(
                 _volume.value,

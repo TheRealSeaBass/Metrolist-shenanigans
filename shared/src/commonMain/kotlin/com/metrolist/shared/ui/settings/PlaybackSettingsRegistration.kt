@@ -15,6 +15,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.runtime.Composable
 import com.metrolist.shared.generated.resources.*
+import com.metrolist.shared.settings.CrossfadeCurve
 import com.metrolist.shared.settings.KeepScreenOnMode
 import com.metrolist.shared.settings.LoudnessLevel
 import com.metrolist.shared.settings.Settings
@@ -36,6 +37,7 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
             SettingsChoice("AUTO", stringResource(Res.string.audio_quality_auto)),
             SettingsChoice("HIGH", stringResource(Res.string.audio_quality_high)),
         )
+    val curveChoices = crossfadeCurveChoices()
     val loudnessLevelChoices =
         LoudnessLevel.entries.map { level ->
             SettingsChoice(
@@ -241,6 +243,8 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                     description = stringResource(Res.string.settings_equalizer_overview),
                 )
             }
+        }
+        group("transitions", stringResource(Res.string.settings_transitions)) {
             switch(
                 id = "crossfadeEnabled",
                 title = stringResource(Res.string.crossfade),
@@ -266,6 +270,25 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 enabled = settings.crossfadeEnabled,
             ) {
                 settings.crossfadeDuration = it.roundToInt().toFloat()
+                host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
+            }
+            choice(
+                id = "crossfadeCurve",
+                title = stringResource(Res.string.crossfade_curve),
+                valueLabel = curveChoices.first { it.id == settings.crossfadeCurve.name }.label,
+                choices = curveChoices,
+                selectedChoiceId = settings.crossfadeCurve.name,
+                enabled = settings.crossfadeEnabled,
+                description =
+                    stringResource(
+                        when (settings.crossfadeCurve) {
+                            CrossfadeCurve.EQUAL_POWER -> Res.string.crossfade_curve_equal_power_desc
+                            CrossfadeCurve.S_CURVE -> Res.string.crossfade_curve_s_curve_desc
+                            CrossfadeCurve.LINEAR -> Res.string.crossfade_curve_linear_desc
+                        },
+                    ),
+            ) {
+                settings.crossfadeCurve = CrossfadeCurve.valueOf(it)
                 host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
             }
             switch(
