@@ -176,7 +176,7 @@ private interface GLib : Library {
 private val gtkTasks = ConcurrentHashMap.newKeySet<GtkTask>()
 private val glib by lazy { Native.load("glib-2.0", GLib::class.java) }
 
-private fun dispatchToGtk(block: () -> Unit) {
+internal fun dispatchToGtk(block: () -> Unit) {
     lateinit var callback: GtkTask
     callback =
         GtkTask {

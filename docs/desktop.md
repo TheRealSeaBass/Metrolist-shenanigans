@@ -68,6 +68,8 @@ Crossfade starts the prepared next player muted while the outgoing track keeps p
 
 Embedded login requires WebKitGTK. Linux credentials require libsecret, `secret-tool`, `dbus-send` and a running Secret Service. Install these runtime dependencies through your distribution.
 
+On the X11 backend Wry wraps its container as a foreign GDK window, and GDK ignores focus events on foreign windows, so WebKitGTK never saw an active toplevel and hid the caret and focus styles in sign-in fields. `LinuxWebViewFocus` marks each Wry window inside a login dialog active while X input focus is inside it, on dialog focus changes and every 300 ms while the dialog is open. Pure Wayland sessions embed WebKitGTK as a GTK widget and do not need it. Login dialogs also keep a Cancel button and close on Escape because tiling compositors such as Hyprland draw no title-bar close button for these windows.
+
 Linux launchers default `WEBKIT_DISABLE_DMABUF_RENDERER` and `WEBKIT_DISABLE_COMPOSITING_MODE` to `1` to avoid black-window and GBM failures. Ordinary launchers preserve exported overrides; Flatpak forces both values.
 
 ## PO tokens

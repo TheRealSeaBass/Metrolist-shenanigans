@@ -13,6 +13,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +37,7 @@ import com.metrolist.desktop.ui.components.rememberLinuxWebKitAvailable
 import com.metrolist.desktop.utils.WaylandScale
 import com.metrolist.desktop.utils.prepareDesktopWebViewDataDirectory
 import com.metrolist.desktop.web.LinuxWebViewCanvas
+import com.metrolist.desktop.web.LinuxWebViewFocus
 import com.metrolist.desktop.web.rememberDesktopBrowser
 import com.metrolist.desktop.window.ClearWindowContentOnDispose
 import com.metrolist.desktop.window.DesktopDialogWindow
@@ -163,6 +165,13 @@ private fun EmbeddedDiscordLoginDialog(
         visible = true,
     ) {
         ClearWindowContentOnDispose(awtDialog)
+        val dialog = awtDialog
+        if (OsUtil.isLinux && dialog != null) {
+            DisposableEffect(dialog) {
+                val detach = LinuxWebViewFocus.attach(dialog)
+                onDispose { detach() }
+            }
+        }
         DesktopDensityProvider {
             if (webKitAvailable == null) {
                 WebViewAvailabilityLoading()
