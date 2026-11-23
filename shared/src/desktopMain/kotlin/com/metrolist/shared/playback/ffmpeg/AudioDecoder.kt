@@ -65,8 +65,23 @@ class AudioDecoder private constructor(
         }
     }
 
-    val sampleRate = frameGrabber.sampleRate
-    val audioChannels = frameGrabber.audioChannels
+    var sampleRate = frameGrabber.sampleRate
+        private set
+    var audioChannels = frameGrabber.audioChannels
+        private set
+
+    fun convertOutput(
+        sampleRate: Int,
+        channels: Int,
+    ) {
+        if (sampleRate <= 0 || channels <= 0) return
+        synchronized(frameGrabber) {
+            frameGrabber.sampleRate = sampleRate
+            frameGrabber.audioChannels = channels
+            this.sampleRate = sampleRate
+            this.audioChannels = channels
+        }
+    }
 
     val duration = frameGrabber.getLengthInTime() / 1000
 

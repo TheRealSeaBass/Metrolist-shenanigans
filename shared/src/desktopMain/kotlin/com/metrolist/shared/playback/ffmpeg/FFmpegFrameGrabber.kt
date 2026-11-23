@@ -594,6 +594,12 @@ class FFmpegFrameGrabber : FrameGrabber {
 
     override fun getLengthInTime(): Long = (oc?.takeUnless { it.isNull }?.duration() ?: 0L) * 1000000L / AV_TIME_BASE
 
+    private fun decodedAudioFrameDuration(): Double {
+        val decoded = samples_frame?.takeUnless { it.isNull } ?: return 0.0
+        val rate = decoded.sample_rate().takeIf { it > 0 } ?: audio_c?.takeUnless { it.isNull }?.sample_rate() ?: return 0.0
+        return if (rate > 0) AV_TIME_BASE * decoded.nb_samples() / rate.toDouble() else 0.0
+    }
+
     override fun start() {
         start(true)
     }
@@ -1423,6 +1429,8 @@ class FFmpegFrameGrabber : FrameGrabber {
                     ) < 0
                 ) {
                     return
+                } else if (nbChannels == 1 && outputChannels == 2 && swr_set_matrix(samples_convert_ctx, doubleArrayOf(1.0, 1.0), 1) < 0) {
+                    return
                 } else if (swr_init(samples_convert_ctx) < 0) {
                     return
                 }
@@ -1746,8 +1754,8 @@ class FFmpegFrameGrabber : FrameGrabber {
                 var frameDuration = 0.0
                 if (seekFrame.type == Frame.Type.VIDEO && frameRate > 0) {
                     frameDuration = AV_TIME_BASE / frameRate
-                } else if (seekFrame.samples != null && samples_frame != null && sampleRate > 0) {
-                    frameDuration = AV_TIME_BASE * samples_frame!!.nb_samples() / sampleRate.toDouble()
+                } else if (seekFrame.samples != null) {
+                    frameDuration = decodedAudioFrameDuration()
                 }
 
                 if (frameDuration > 0.0) {
@@ -1767,8 +1775,8 @@ class FFmpegFrameGrabber : FrameGrabber {
                     frameDuration = 0.0
                     if (seekFrame.type == Frame.Type.VIDEO && frameRate > 0) {
                         frameDuration = AV_TIME_BASE / frameRate
-                    } else if (seekFrame.samples != null && samples_frame != null && sampleRate > 0) {
-                        frameDuration = AV_TIME_BASE * samples_frame!!.nb_samples() / sampleRate.toDouble()
+                    } else if (seekFrame.samples != null) {
+                        frameDuration = decodedAudioFrameDuration()
                     }
 
                     var delta = 0.0

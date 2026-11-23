@@ -64,6 +64,8 @@ At the end of a track, desktop waits for the remaining PCM buffer duration plus 
 
 Crossfade starts the prepared next player muted while the outgoing track keeps playing. Both gains follow the outgoing playback clock, with user volume, normalization and sleep-timer gain applied to each track. Pausing stops both players and holds the fade. The next track becomes current when the fade completes or the outgoing track ends; promotion then closes the outgoing player. Cancelling the fade stops the incoming player and restores the outgoing gain. Same-album gapless playback skips the fade.
 
+All players render into one shared Java Sound line through `AudioOutputMixer`, so the system mixer shows a single Metrolist stream, including during crossfades. Each renderer writes to a voice of that line; volume and crossfade gain apply per voice at mix time, and overlapping voices pass through a soft limiter. The line opens at the sample rate of the first track it plays, and FFmpeg resamples later tracks to that rate and to stereo. It closes after a minute without players. If the device fails, every voice loses its line and the renderers reopen it through the usual recovery path.
+
 ## Linux login
 
 Embedded login requires WebKitGTK. Linux credentials require libsecret, `secret-tool`, `dbus-send` and a running Secret Service. Install these runtime dependencies through your distribution.
