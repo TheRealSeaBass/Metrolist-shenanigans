@@ -2163,6 +2163,7 @@ class ExoPlaybackPlayer(
             enabled = Settings.shared.audioNormalization,
             level = Settings.shared.loudnessLevel,
             perceptualLoudnessDb = this?.perceptualLoudnessDb,
+            clientName = this?.clientName,
         )
 
     override fun startNextPlayback(): Boolean {

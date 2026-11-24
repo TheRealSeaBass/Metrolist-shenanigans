@@ -1243,9 +1243,21 @@ class MusicPlayer internal constructor(
         val resource = _currentPlaybackResource.value
         val nextResource = preparedPlayback?.resource
         val currentNormalizationGain =
-            playbackNormalizationGain(resource?.loudnessDb, normalizationEnabled, level, resource?.perceptualLoudnessDb)
+            playbackNormalizationGain(
+                resource?.loudnessDb,
+                normalizationEnabled,
+                level,
+                resource?.perceptualLoudnessDb,
+                resource?.clientName,
+            )
         val nextNormalizationGain =
-            playbackNormalizationGain(nextResource?.loudnessDb, normalizationEnabled, level, nextResource?.perceptualLoudnessDb)
+            playbackNormalizationGain(
+                nextResource?.loudnessDb,
+                normalizationEnabled,
+                level,
+                nextResource?.perceptualLoudnessDb,
+                nextResource?.clientName,
+            )
         audioTapGain.value = currentNormalizationGain.coerceAtLeast(1f)
         preparedPlayback?.audioTapGain?.value = nextNormalizationGain.coerceAtLeast(1f)
         val progress =
