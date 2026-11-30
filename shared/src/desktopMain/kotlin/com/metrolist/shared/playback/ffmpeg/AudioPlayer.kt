@@ -18,6 +18,7 @@ class AudioPlayer(
     private val onPlaybackFailed: (AudioPlayer, Throwable) -> Unit = { _, _ -> },
     private val onStateChanged: () -> Unit = {},
     private val rendererFactory: (Int, Int) -> AudioRenderer = ::AudioRenderer,
+    private val outputMixer: AudioOutputMixer? = AudioOutputMixer.shared,
 ) {
     @Volatile
     private var decoder: AudioDecoder? = null
@@ -180,6 +181,7 @@ class AudioPlayer(
     ): Boolean {
         close()
         closeStarted.set(false)
+        trimLeadingSilenceOnStart = false
         frameQueue = LinkedBlockingQueue(15)
         synchronized(ptsLock) {
             anchorAudioPtsMs = null
@@ -198,6 +200,7 @@ class AudioPlayer(
         return try {
             val d = createDecoder()
             preparedDecoder = d
+            outputMixer?.let { mixer -> d.convertOutput(mixer.outputSampleRate(d.sampleRate), mixer.channels) }
             if (startPaused) {
                 preparedRenderer = createRenderer(d).also { it.pause() }
             }
@@ -237,11 +240,24 @@ class AudioPlayer(
         }
     }
 
+    @Volatile
+    private var trimLeadingSilenceOnStart = false
+
+    fun automixBodyDb(): Float? = renderer?.automixBodyDb()
+
+    fun trimLeadingSilence() {
+        synchronized(preparationLock) {
+            trimLeadingSilenceOnStart = true
+            renderer?.trimLeadingSilence()
+        }
+    }
+
     private fun createRenderer(decoder: AudioDecoder): AudioRenderer =
         rendererFactory(decoder.sampleRate, decoder.audioChannels).also {
             synchronized(preparationLock) {
                 it.setVolume(effectiveVolume())
                 it.normalizationGain = normalizationGain
+                if (trimLeadingSilenceOnStart) it.trimLeadingSilence()
             }
             it.setPlaybackSpeed(currentPlaybackSpeed)
             it.setPlaybackPitch(currentPlaybackPitch)

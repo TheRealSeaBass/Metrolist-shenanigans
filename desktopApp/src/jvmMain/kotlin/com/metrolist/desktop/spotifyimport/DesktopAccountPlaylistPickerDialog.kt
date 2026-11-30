@@ -29,8 +29,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.rememberDialogState
 import com.metrolist.desktop.ui.DesktopDensityProvider
+import com.metrolist.desktop.ui.rememberScaledDialogState
 import com.metrolist.desktop.window.ClearWindowContentOnDispose
 import com.metrolist.desktop.window.DesktopDialogWindow
 import com.metrolist.shared.generated.resources.Res
@@ -67,7 +67,7 @@ internal fun DesktopAccountPlaylistPickerDialog(
     DesktopDialogWindow(
         onCloseRequest = onDismissRequest,
         title = stringResource(title),
-        state = rememberDialogState(width = 760.dp, height = 720.dp),
+        state = rememberScaledDialogState(width = 760.dp, height = 720.dp),
         visible = true,
     ) {
         ClearWindowContentOnDispose(awtDialog)

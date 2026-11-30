@@ -277,6 +277,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.imageio.ImageIO
 import javax.swing.JOptionPane
 import javax.swing.SwingUtilities
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import java.awt.Color as AwtColor
 
@@ -1192,6 +1193,7 @@ private fun runDesktopApp(args: Array<String>) {
         }
         val savedWidth = Settings.shared.savedWidth
         val savedHeight = Settings.shared.savedHeight
+        val geometryScale = remember { WaylandScale.windowGeometryScale() }
 
         val windowPlacement =
             remember {
@@ -1213,7 +1215,7 @@ private fun runDesktopApp(args: Array<String>) {
             rememberWindowState(
                 placement = windowPlacement,
                 position = savedPosition?.let { WindowPosition(it.x.dp, it.y.dp) } ?: WindowPosition(Alignment.Center),
-                size = DpSize(savedWidth.coerceAtLeast(800).dp, savedHeight.coerceAtLeast(500).dp),
+                size = DpSize(savedWidth.coerceAtLeast(800).dp * geometryScale, savedHeight.coerceAtLeast(500).dp * geometryScale),
             )
 
         var lastFloatingSize by remember { mutableStateOf(windowState.size) }
@@ -1226,8 +1228,8 @@ private fun runDesktopApp(args: Array<String>) {
         }
         DisposableEffect(windowState) {
             onDispose {
-                Settings.shared.savedWidth = lastFloatingSize.width.value.toInt()
-                Settings.shared.savedHeight = lastFloatingSize.height.value.toInt()
+                Settings.shared.savedWidth = (lastFloatingSize.width.value / geometryScale).roundToInt()
+                Settings.shared.savedHeight = (lastFloatingSize.height.value / geometryScale).roundToInt()
                 (lastFloatingPosition as? WindowPosition.Absolute)?.let {
                     Settings.shared.desktopWindowPosition = "${it.x.value.toInt()},${it.y.value.toInt()}"
                 }
@@ -1359,11 +1361,29 @@ private fun runDesktopApp(args: Array<String>) {
         }
 
         val appTitle = if (BuildConfig.DEBUG) "Metrolist Debug" else "Metrolist"
+        val currentTrack = if (backendReady) PlayerState.currentTrack else null
         val windowTitle =
-            PlayerState.currentTrack?.takeIf { it.title.isNotBlank() }?.let { track ->
+            currentTrack?.takeIf { it.title.isNotBlank() }?.let { track ->
                 val artists = track.artists.joinToString { it.displayName }
                 if (artists.isBlank()) track.title else stringResource(Res.string.window_title_now_playing, track.title, artists)
             } ?: appTitle
+
+        if (integrationsReady && Settings.shared.desktopOnboardingComplete) {
+            MiniplayerWindow()
+        }
+
+        // System tray icon (stock Compose Tray on macOS, ComposeNativeTray on Linux/Windows)
+        if (integrationsReady) {
+            with(ComposeTrayManager) {
+                TrayIcon()
+            }
+        }
+
+        if (!ComposeTrayManager.mainWindowComposed) {
+            LaunchedEffect(Unit) { ComposeTrayManager.releaseMemory() }
+            return@desktopApplication
+        }
+
         DesktopWindow(
             onCloseRequest = { minimizeToTrayOrClose() },
             title = windowTitle,
@@ -1717,17 +1737,6 @@ private fun runDesktopApp(args: Array<String>) {
                         }
                     }
                 }
-            }
-        }
-
-        if (integrationsReady && Settings.shared.desktopOnboardingComplete) {
-            MiniplayerWindow()
-        }
-
-        // System tray icon (stock Compose Tray on macOS, ComposeNativeTray on Linux/Windows)
-        if (integrationsReady) {
-            with(ComposeTrayManager) {
-                TrayIcon()
             }
         }
     }

@@ -13,6 +13,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,7 +26,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.AwtWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.rememberDialogState
 import com.metrolist.desktop.auth.DesktopDiscordLogin
 import com.metrolist.desktop.auth.DiscordLoginNavigation
 import com.metrolist.desktop.auth.registerDesktopDiscordCallback
@@ -33,9 +33,11 @@ import com.metrolist.desktop.ui.DesktopDensityProvider
 import com.metrolist.desktop.ui.components.WebViewAvailabilityLoading
 import com.metrolist.desktop.ui.components.WebViewUnavailableContent
 import com.metrolist.desktop.ui.components.rememberLinuxWebKitAvailable
+import com.metrolist.desktop.ui.rememberScaledDialogState
 import com.metrolist.desktop.utils.WaylandScale
 import com.metrolist.desktop.utils.prepareDesktopWebViewDataDirectory
 import com.metrolist.desktop.web.LinuxWebViewCanvas
+import com.metrolist.desktop.web.LinuxWebViewFocus
 import com.metrolist.desktop.web.rememberDesktopBrowser
 import com.metrolist.desktop.window.ClearWindowContentOnDispose
 import com.metrolist.desktop.window.DesktopDialogWindow
@@ -159,10 +161,17 @@ private fun EmbeddedDiscordLoginDialog(
     DesktopDialogWindow(
         onCloseRequest = onDismissRequest,
         title = stringResource(Res.string.sign_in_discord),
-        state = rememberDialogState(width = 600.dp, height = 700.dp),
+        state = rememberScaledDialogState(width = 600.dp, height = 700.dp),
         visible = true,
     ) {
         ClearWindowContentOnDispose(awtDialog)
+        val dialog = awtDialog
+        if (OsUtil.isLinux && dialog != null) {
+            DisposableEffect(dialog) {
+                val detach = LinuxWebViewFocus.attach(dialog)
+                onDispose { detach() }
+            }
+        }
         DesktopDensityProvider {
             if (webKitAvailable == null) {
                 WebViewAvailabilityLoading()

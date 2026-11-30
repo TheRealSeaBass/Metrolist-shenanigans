@@ -148,11 +148,16 @@ object LayoutUtils {
         }
     }
 
-    fun syncContentState(route: Screen) {
-        PlayerState.exitExpanded()
-        UiState.showSignIn = false
-        UiState.showSwitchChannel = false
-        UiState.showSettings = false
+    fun syncContentState(
+        route: Screen,
+        closeOverlays: Boolean = true,
+    ) {
+        if (closeOverlays) {
+            PlayerState.exitExpanded()
+            UiState.showSignIn = false
+            UiState.showSwitchChannel = false
+            UiState.showSettings = false
+        }
 
         when (route) {
             is Screen.Artist -> {

@@ -2,6 +2,10 @@ package com.metrolist.desktop.state.playback
 
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isPodcast
+import com.metrolist.shared.playback.AUTOMIX_TAIL_SCAN_MS
+import com.metrolist.shared.playback.AutomixCue
+import com.metrolist.shared.playback.AutomixTail
+import com.metrolist.shared.playback.AutomixTransition
 import com.metrolist.shared.playback.MusicPlayer
 import com.metrolist.shared.playback.MusicQueue
 import com.metrolist.shared.playback.playbackCrossfadeGains
@@ -13,6 +17,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -211,10 +216,32 @@ internal class DesktopQueueTransitions(
         token: MusicPlayer.PlaybackPreloadToken,
         fadeDurationMs: Long,
     ) {
-        player.setCrossfadeSampling(fadeDurationMs)
-        combine(player.currentPosition, player.duration, player.playbackSpeed, player.isPlaying) { position, duration, speed, playing ->
-            playing && desktopRemainingOutputMs(position, duration, speed) <= fadeDurationMs
-        }.first { it }
+        val automix = Settings.shared.crossfadeAutomix
+        if (automix) player.trimNextLeadingSilence(token)
+        player.setCrossfadeSampling(if (automix) AUTOMIX_TAIL_SCAN_MS else fadeDurationMs)
+        val tail = MutableStateFlow<AutomixTail?>(null)
+        val scan = if (automix) scope.launch(Dispatchers.IO) { tail.value = player.scanAutomixTail { isActive } } else null
+        val transition =
+            try {
+                combine(player.currentPosition, player.duration, player.playbackSpeed, player.isPlaying, tail) {
+                    position,
+                    duration,
+                    speed,
+                    playing,
+                    scanned,
+                    ->
+                    val remainingMs = desktopRemainingOutputMs(position, duration, speed)
+                    if (!playing) {
+                        null
+                    } else {
+                        scanned?.transitionAt(position, fadeDurationMs, speed)
+                            ?: AutomixTransition(if (automix) remainingMs else fadeDurationMs, AutomixCue.END)
+                                .takeIf { remainingMs <= fadeDurationMs }
+                    }
+                }.filterNotNull().first()
+            } finally {
+                scan?.cancel()
+            }
         if (!allowed() || !hasCurrentTarget() || preloadToken != token || !player.isPreloadedNextActive(token)) {
             player.setCrossfadeSampling(null)
             return
@@ -231,7 +258,7 @@ internal class DesktopQueueTransitions(
             return
         }
         val startPosition = player.currentPosition.value
-        val clock = DesktopCrossfadeClock(startPosition, fadeDurationMs)
+        val clock = DesktopCrossfadeClock(startPosition, transition.fadeMs)
         var progress = 0f
         while (progress < 1f) {
             if (!allowed() || !hasCurrentTarget() || !player.isPreloadedNextActive(token) || player.nextPlayerFailed) {
@@ -242,7 +269,7 @@ internal class DesktopQueueTransitions(
             val sampledPlaying = player.isPlaying.value
             progress = maxOf(progress, clock.sample(sampledPosition, player.playbackSpeed.value, sampledPlaying, pendingEof))
             if (sampledPlaying || pendingEof) {
-                val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress)
+                val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress, transition.curve(Settings.shared.crossfadeCurve))
                 player.setTransitionVolume(outgoingGain * 100f)
                 player.setNextVolume(incomingGain * 100f)
             }
@@ -317,7 +344,7 @@ internal fun desktopRemainingOutputMs(
     positionMs: Long,
     durationMs: Long,
     speed: Float,
-): Long = ((durationMs - positionMs).coerceAtLeast(0L) / speed).toLong()
+): Long = if (durationMs <= 0L) Long.MAX_VALUE else ((durationMs - positionMs).coerceAtLeast(0L) / speed).toLong()
 
 internal class DesktopCrossfadeClock(
     private var lastPositionMs: Long,

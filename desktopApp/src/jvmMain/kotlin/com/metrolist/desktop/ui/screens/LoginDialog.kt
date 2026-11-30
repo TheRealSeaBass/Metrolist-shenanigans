@@ -22,6 +22,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,14 +38,15 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.rememberDialogState
 import com.metrolist.desktop.auth.readWindowsLoginHelperOutput
 import com.metrolist.desktop.ui.DesktopDensityProvider
 import com.metrolist.desktop.ui.components.WebViewAvailabilityLoading
 import com.metrolist.desktop.ui.components.WebViewUnavailableContent
 import com.metrolist.desktop.ui.components.rememberLinuxWebKitAvailable
+import com.metrolist.desktop.ui.rememberScaledDialogState
 import com.metrolist.desktop.utils.prepareDesktopWebViewDataDirectory
 import com.metrolist.desktop.web.DesktopBrowser
+import com.metrolist.desktop.web.LinuxWebViewFocus
 import com.metrolist.desktop.web.rememberDesktopBrowser
 import com.metrolist.desktop.window.ClearWindowContentOnDispose
 import com.metrolist.desktop.window.DesktopDialogWindow
@@ -174,10 +176,25 @@ fun LoginDialog(
             } else {
                 stringResource(Res.string.sign_in_youtube_music)
             },
-        state = rememberDialogState(width = 600.dp, height = 700.dp),
+        state = rememberScaledDialogState(width = 600.dp, height = 700.dp),
         visible = true,
+        onPreviewKeyEvent = { event ->
+            if (event.key == Key.Escape && event.type == KeyEventType.KeyDown) {
+                requestDismiss()
+                true
+            } else {
+                false
+            }
+        },
     ) {
         ClearWindowContentOnDispose(awtDialog)
+        val dialog = awtDialog
+        if (OsUtil.isLinux && dialog != null) {
+            DisposableEffect(dialog) {
+                val detach = LinuxWebViewFocus.attach(dialog)
+                onDispose { detach() }
+            }
+        }
         MaterialTheme(colorScheme = colorScheme, typography = typography, shapes = shapes) {
             Surface(Modifier.fillMaxSize()) {
                 DesktopDensityProvider {
@@ -754,8 +771,12 @@ private fun WebViewContent(
         // Native WebViews draw above Compose overlays, so keep completion controls outside the browser.
         Row(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
-            horizontalArrangement = Arrangement.End,
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            OutlinedButton(onClick = onDismissRequest, shapes = ButtonDefaults.shapes()) {
+                Text(stringResource(Res.string.cancel))
+            }
             if (loginStage == LoginStage.CheckingAccounts || loginStage == LoginStage.Completing) {
                 ContainedLoadingIndicator()
             } else {
@@ -841,7 +862,7 @@ private fun WebViewPromptWindow(
     DesktopDialogWindow(
         onCloseRequest = onCloseRequest,
         title = title,
-        state = rememberDialogState(width = 480.dp, height = height),
+        state = rememberScaledDialogState(width = 480.dp, height = height),
         onPreviewKeyEvent = { event ->
             if (event.key == Key.Escape && event.type == KeyEventType.KeyDown) {
                 onCloseRequest()

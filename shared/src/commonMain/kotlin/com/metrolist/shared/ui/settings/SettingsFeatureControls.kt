@@ -57,6 +57,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -73,6 +76,8 @@ import com.metrolist.shared.api.artwork.CanvasContentSource
 import com.metrolist.shared.api.artwork.isEnabled
 import com.metrolist.shared.generated.resources.*
 import com.metrolist.shared.model.LyricsProvider
+import com.metrolist.shared.playback.playbackCrossfadeGains
+import com.metrolist.shared.settings.CrossfadeCurve
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.settings.SliderStyle
 import com.metrolist.shared.settings.ThemeMode
@@ -388,6 +393,60 @@ internal fun ThemeModePreview(
                 Box(Modifier.fillMaxSize().background(Color.Black))
             }
         }
+    }
+}
+
+@Composable
+internal fun crossfadeCurveChoices(): List<SettingsChoice> =
+    listOf(
+        SettingsChoice(
+            CrossfadeCurve.EQUAL_POWER.name,
+            stringResource(Res.string.crossfade_curve_equal_power),
+            preview = { CrossfadeCurvePreview(CrossfadeCurve.EQUAL_POWER) },
+        ),
+        SettingsChoice(
+            CrossfadeCurve.S_CURVE.name,
+            stringResource(Res.string.crossfade_curve_s_curve),
+            preview = { CrossfadeCurvePreview(CrossfadeCurve.S_CURVE) },
+        ),
+        SettingsChoice(
+            CrossfadeCurve.LINEAR.name,
+            stringResource(Res.string.crossfade_curve_linear),
+            preview = { CrossfadeCurvePreview(CrossfadeCurve.LINEAR) },
+        ),
+    )
+
+@Composable
+internal fun CrossfadeCurvePreview(
+    curve: CrossfadeCurve,
+    modifier: Modifier = Modifier,
+) {
+    val outgoingColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val incomingColor = MaterialTheme.colorScheme.primary
+    Canvas(modifier.width(72.dp).height(32.dp)) {
+        val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+        val inset = stroke.width / 2f
+        val width = size.width - stroke.width
+        val height = size.height - stroke.width
+        val outgoing = Path()
+        val incoming = Path()
+        val steps = 32
+        for (step in 0..steps) {
+            val progress = step / steps.toFloat()
+            val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress, curve)
+            val x = inset + progress * width
+            val outgoingY = inset + (1f - outgoingGain) * height
+            val incomingY = inset + (1f - incomingGain) * height
+            if (step == 0) {
+                outgoing.moveTo(x, outgoingY)
+                incoming.moveTo(x, incomingY)
+            } else {
+                outgoing.lineTo(x, outgoingY)
+                incoming.lineTo(x, incomingY)
+            }
+        }
+        drawPath(outgoing, outgoingColor, style = stroke)
+        drawPath(incoming, incomingColor, style = stroke)
     }
 }
 
