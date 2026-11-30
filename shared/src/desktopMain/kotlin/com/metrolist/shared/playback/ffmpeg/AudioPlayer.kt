@@ -171,6 +171,7 @@ class AudioPlayer(
     ): Boolean {
         close()
         closeStarted.set(false)
+        trimLeadingSilenceOnStart = false
         frameQueue = LinkedBlockingQueue(15)
         synchronized(ptsLock) {
             anchorAudioPtsMs = null
@@ -229,11 +230,24 @@ class AudioPlayer(
         }
     }
 
+    @Volatile
+    private var trimLeadingSilenceOnStart = false
+
+    fun automixBodyDb(): Float? = renderer?.automixBodyDb()
+
+    fun trimLeadingSilence() {
+        synchronized(preparationLock) {
+            trimLeadingSilenceOnStart = true
+            renderer?.trimLeadingSilence()
+        }
+    }
+
     private fun createRenderer(decoder: AudioDecoder): AudioRenderer =
         rendererFactory(decoder.sampleRate, decoder.audioChannels).also {
             synchronized(preparationLock) {
                 it.setVolume(effectiveVolume())
                 it.normalizationGain = normalizationGain
+                if (trimLeadingSilenceOnStart) it.trimLeadingSilence()
             }
             it.setPlaybackSpeed(currentPlaybackSpeed)
             it.setPlaybackPitch(currentPlaybackPitch)

@@ -59,6 +59,7 @@ import com.metrolist.shared.equalizer.AudioSpectrumMeter
 import com.metrolist.shared.equalizer.EqualizerProfiles
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
+import com.metrolist.shared.playback.AutomixTail
 import com.metrolist.shared.playback.MusicQueue
 import com.metrolist.shared.playback.MusicQueueSnapshot
 import com.metrolist.shared.playback.PlaybackFailure
@@ -1849,6 +1850,7 @@ class ExoPlaybackPlayer(
                     audioSessionId = Util.generateAudioSessionId(context),
                 )
             normalizationProcessors[candidate]?.resource = resource
+            if (Settings.shared.crossfadeAutomix && positionMs == 0L) silenceSupport[candidate]?.automix?.trimNextStreamStart()
             var candidateAudioSource: SeekableMediaSource? = null
             var candidateVideoSource: SeekableMediaSource? = null
             val generation = ++nextGeneration
@@ -2132,6 +2134,15 @@ class ExoPlaybackPlayer(
                         .build(),
                 ).build()
     }
+
+    override fun automixBodyDb(): Float? = silenceSupport[exo]?.automix?.bodyDb()
+
+    override fun scanAutomixTail(
+        resource: PlaybackResource,
+        fromMs: Long,
+        bodyDb: Float?,
+        isActive: () -> Boolean,
+    ): AutomixTail? = AutomixTailScanner.scan(context, resource, fromMs, bodyDb, isActive)
 
     override fun setCrossfadeVolumes(
         outgoingLevel: Float,

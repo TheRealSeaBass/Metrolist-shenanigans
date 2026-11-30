@@ -3107,6 +3107,10 @@
     <string name="crossfade_curve_s_curve_desc">Eases out of one song and into the next</string>
     <!-- Translators: Supporting text for the Linear fade curve option. -->
     <string name="crossfade_curve_linear_desc">Changes both volumes at a constant rate</string>
+    <!-- Translators: Option label in the crossfade settings for automatic, DJ-style song transitions. -->
+    <string name="crossfade_automix">AutoMix</string>
+    <!-- Translators: Supporting text beneath the AutoMix option in the crossfade settings. -->
+    <string name="crossfade_automix_desc">Start the next song when this one fades out or goes silent, and skip silence at the start of the next song</string>
 
     <!-- Romanization Settings -->
     <!-- Translators: Option to show translations included with lyrics. -->
