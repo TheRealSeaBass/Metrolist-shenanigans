@@ -18,6 +18,7 @@ class AudioPlayer(
     private val onPlaybackFailed: (AudioPlayer, Throwable) -> Unit = { _, _ -> },
     private val onStateChanged: () -> Unit = {},
     private val rendererFactory: (Int, Int) -> AudioRenderer = ::AudioRenderer,
+    private val outputMixer: AudioOutputMixer? = AudioOutputMixer.shared,
 ) {
     @Volatile
     private var decoder: AudioDecoder? = null
@@ -188,6 +189,7 @@ class AudioPlayer(
         return try {
             val d = createDecoder()
             preparedDecoder = d
+            outputMixer?.let { mixer -> d.convertOutput(mixer.outputSampleRate(d.sampleRate), mixer.channels) }
             if (startPaused) {
                 preparedRenderer = createRenderer(d).also { it.pause() }
             }
