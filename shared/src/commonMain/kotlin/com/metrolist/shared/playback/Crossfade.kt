@@ -138,17 +138,33 @@ fun playbackCrossfadeGains(
     return outgoing.coerceIn(0f, 1f) to incoming.coerceIn(0f, 1f.nextDown())
 }
 
+private const val YOUTUBE_MUSIC_LOUDNESS_REFERENCE_LUFS = -7.0
+private const val YOUTUBE_LOUDNESS_REFERENCE_LUFS = -14.0
+
+fun playbackLoudnessLufs(
+    loudnessDb: Double?,
+    perceptualLoudnessDb: Double?,
+    clientName: String? = null,
+): Double? =
+    perceptualLoudnessDb?.takeIf { it.isFinite() }
+        ?: loudnessDb?.takeIf { it.isFinite() }?.let { it + loudnessReferenceLufs(clientName) }
+
+private fun loudnessReferenceLufs(clientName: String?): Double =
+    if (clientName == null || clientName == "local" || clientName == "unknown" || "REMIX" in clientName || "MUSIC" in clientName) {
+        YOUTUBE_MUSIC_LOUDNESS_REFERENCE_LUFS
+    } else {
+        YOUTUBE_LOUDNESS_REFERENCE_LUFS
+    }
+
 fun playbackNormalizationGain(
     loudnessDb: Double?,
     enabled: Boolean,
     level: LoudnessLevel = LoudnessLevel.BALANCED,
     perceptualLoudnessDb: Double? = null,
+    clientName: String? = null,
 ): Float {
     if (!enabled) return 1f
-    val measuredLufs =
-        perceptualLoudnessDb?.takeIf { it.isFinite() }
-            ?: loudnessDb?.takeIf { it.isFinite() }?.let { it + LoudnessLevel.AGGRESSIVE.targetLufs }
-            ?: return 1f
+    val measuredLufs = playbackLoudnessLufs(loudnessDb, perceptualLoudnessDb, clientName) ?: return 1f
     val gainMb = ((level.targetLufs - measuredLufs) * 100.0).toInt().coerceIn(-1500, 300)
     return 10.0.pow(gainMb / 2000.0).toFloat()
 }

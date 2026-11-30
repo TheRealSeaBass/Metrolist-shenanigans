@@ -21,6 +21,7 @@ import com.metrolist.shared.network.HttpFailureLog
 import com.metrolist.shared.network.sharedHttpEngine
 import com.metrolist.shared.network.sharedHttpTransportHandlesFailures
 import com.metrolist.shared.playback.downloadSabrAudio
+import com.metrolist.shared.playback.playbackLoudnessLufs
 import com.metrolist.shared.repository.LyricsRepository
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
@@ -892,7 +893,8 @@ object DownloadManager {
                                 mimeType = storedMimeType,
                                 explicitness = song.artworkExplicitness,
                                 loudnessDb = downloadedResource?.loudnessDb,
-                                perceptualLoudnessDb = downloadedResource?.perceptualLoudnessDb,
+                                perceptualLoudnessDb =
+                                    downloadedResource?.let { playbackLoudnessLufs(it.loudnessDb, it.perceptualLoudnessDb, it.clientName) },
                             )
                         synchronized(metadataLock) {
                             if (activeJobs[song.id] !== coroutineContext[Job]) throw CancellationException("Download removed")

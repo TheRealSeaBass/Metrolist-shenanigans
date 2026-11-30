@@ -24,6 +24,7 @@ import com.metrolist.shared.playback.PlaybackPreCache
 import com.metrolist.shared.playback.canReuseCachedAudio
 import com.metrolist.shared.playback.downloadSabrAudio
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
+import com.metrolist.shared.playback.playbackLoudnessLufs
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.storage.audioCacheBudget
@@ -627,7 +628,12 @@ object SongCacheManager {
                                             System.currentTimeMillis(),
                                             targetSong.artworkExplicitness,
                                             loudnessDb = cacheResource.loudnessDb,
-                                            perceptualLoudnessDb = cacheResource.perceptualLoudnessDb,
+                                            perceptualLoudnessDb =
+                                                playbackLoudnessLufs(
+                                                    cacheResource.loudnessDb,
+                                                    cacheResource.perceptualLoudnessDb,
+                                                    cacheResource.clientName,
+                                                ),
                                             itag = cacheResource.itag,
                                             mimeType = cacheResource.mimeType,
                                             codecs = cacheResource.codecs,

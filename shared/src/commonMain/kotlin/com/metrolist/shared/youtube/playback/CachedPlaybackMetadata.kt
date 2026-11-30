@@ -1,6 +1,7 @@
 package com.metrolist.shared.youtube.playback
 
 import com.metrolist.shared.db.entities.FormatEntity
+import com.metrolist.shared.playback.playbackLoudnessLufs
 
 fun PlaybackResource.toCachedFormatEntity(
     id: String,
@@ -20,7 +21,7 @@ fun PlaybackResource.toCachedFormatEntity(
         sampleRate = sampleRate,
         contentLength = contentLengthBytes,
         loudnessDb = loudnessDb,
-        perceptualLoudnessDb = perceptualLoudnessDb,
+        perceptualLoudnessDb = playbackLoudnessLufs(loudnessDb, perceptualLoudnessDb, clientName),
         playbackUrl = null,
     )
 }

@@ -1000,6 +1000,7 @@ class MusicPlayer(
             Settings.shared.audioNormalization,
             Settings.shared.loudnessLevel,
             this?.perceptualLoudnessDb,
+            this?.clientName,
         )
 
     private fun applyPlaybackGains() {
