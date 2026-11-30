@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.window.WindowState
+import com.metrolist.desktop.state.app.AppState
 import com.metrolist.desktop.state.app.DesktopNavigation
 import com.metrolist.desktop.state.app.UiState
 import com.metrolist.desktop.state.playback.ListenTogetherState
@@ -37,16 +38,22 @@ import com.metrolist.shared.utils.OsUtil
 import dev.nucleusframework.window.tao.TaoWindow
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.compose.resources.stringResource
+import org.jetbrains.skia.Graphics
 import java.awt.Desktop
 import java.awt.Frame
 import java.awt.Window
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import androidx.compose.ui.window.Tray as StockTray
 import dev.nucleusframework.composenativetray.tray.api.Tray as NativeTray
+
+private val HIDDEN_WINDOW_RELEASE_DELAY = 30.seconds
 
 object ComposeTrayManager {
     init {
@@ -61,6 +68,9 @@ object ComposeTrayManager {
     private var onQuit: (() -> Unit)? = null
     private var isWindowVisible = mutableStateOf(true)
     internal val windowVisible: Boolean get() = isWindowVisible.value
+    private val isMainWindowComposed = mutableStateOf(true)
+    internal val mainWindowComposed: Boolean get() = isMainWindowComposed.value
+    private var hiddenWindowRelease: Job? = null
     private val trayEnabled = mutableStateOf(true)
     private var trayDisposed = CompletableDeferred(Unit)
 
@@ -111,6 +121,14 @@ object ComposeTrayManager {
 
     fun showWindow() {
         runOnDesktopUiThread {
+            hiddenWindowRelease?.cancel()
+            hiddenWindowRelease = null
+            if (!isMainWindowComposed.value) {
+                windowState?.isMinimized = false
+                isWindowVisible.value = true
+                isMainWindowComposed.value = true
+                return@runOnDesktopUiThread
+            }
             val tao = mainTaoWindow
             if (tao != null) {
                 windowState?.isMinimized = false
@@ -148,12 +166,33 @@ object ComposeTrayManager {
             if (tao != null) {
                 isWindowVisible.value = false
                 tao.hide()
-                return@runOnDesktopUiThread
+            } else {
+                val window = mainWindow?.takeIf { it.isDisplayable } ?: return@runOnDesktopUiThread
+                isWindowVisible.value = false
+                window.isVisible = false
             }
-            val window = mainWindow?.takeIf { it.isDisplayable } ?: return@runOnDesktopUiThread
-            isWindowVisible.value = false
-            window.isVisible = false
+            hiddenWindowRelease?.cancel()
+            hiddenWindowRelease =
+                AppState.scope.launch {
+                    delay(HIDDEN_WINDOW_RELEASE_DELAY)
+                    if (isWindowVisible.value) return@launch
+                    if (OsUtil.isLinux && mainTaoWindow == null) {
+                        mainWindow = null
+                        isMainWindowComposed.value = false
+                    } else {
+                        releaseMemory()
+                    }
+                }
         }
+    }
+
+    internal suspend fun releaseMemory() {
+        withContext(Dispatchers.IO) {
+            DesktopImageLoader.trimMemory()
+            Graphics.purgeAllCaches()
+            System.gc()
+        }
+        NativeMemoryTrimmer.schedule()
     }
 
     fun setWindowVisible(visible: Boolean) {
@@ -340,7 +379,10 @@ object ComposeTrayManager {
     }
 
     suspend fun cleanup() {
-        withContext(Dispatchers.Main) { trayEnabled.value = false }
+        withContext(Dispatchers.Main) {
+            hiddenWindowRelease?.cancel()
+            trayEnabled.value = false
+        }
         withTimeoutOrNull(1000.milliseconds) { trayDisposed.await() }
         delay(50.milliseconds)
         windowState = null
