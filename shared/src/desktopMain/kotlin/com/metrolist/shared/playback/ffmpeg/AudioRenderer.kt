@@ -34,7 +34,7 @@ class AudioRenderer internal constructor(
     private val silenceSettings: () -> Pair<Boolean, Boolean>,
 ) {
     constructor(sampleRate: Int, channelCount: Int) :
-        this(sampleRate, channelCount, ::openAudioLine, { EqualizerProfiles.configuration }, {
+        this(sampleRate, channelCount, AudioOutputMixer.shared::openVoice, { EqualizerProfiles.configuration }, {
             Settings.shared.skipSilence to
                 Settings.shared.skipSilenceInstant
         })

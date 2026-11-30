@@ -50,6 +50,8 @@ On macOS, Metrolist uses Compose Multiplatform's stock `Tray` backed by OpenJDK'
 
 The tray menu toggles miniplayer visibility independently of the main window. Closing the main window to the tray does not stop miniplayer controls.
 
+After the main window has been hidden to the tray for 30 seconds, the image memory cache and Skia caches are cleared, a concurrent garbage collection lets G1 shrink the heap, and the native allocator is trimmed. On Linux with the X11 backend the hidden window is also disposed, which releases its composition, Skia surface and GL context; showing it again recreates the window with the same geometry and screen, while screen-local state such as scroll positions starts fresh. Windows and macOS keep the hidden window, because taskbar, SMTC and menu bar integrations are bound to it, and a pure Wayland window stays open with only its caches released.
+
 ## Linux audio setup
 
 Desktop uses bundled FFmpeg to decode audio and Java Sound to send PCM through ALSA. Automatic output selection tries named `default`, `pipewire` and `pulse` mixers when the host exposes them. Java Sound's default line is used only when none of those system routes is listed, which supports ALSA devices with other mixer names without bypassing an available system route through a hardware or loopback output.
@@ -64,9 +66,13 @@ At the end of a track, desktop waits for the remaining PCM buffer duration plus 
 
 Crossfade starts the prepared next player muted while the outgoing track keeps playing. Both gains follow the outgoing playback clock, with user volume, normalization and sleep-timer gain applied to each track. Pausing stops both players and holds the fade. The next track becomes current when the fade completes or the outgoing track ends; promotion then closes the outgoing player. Cancelling the fade stops the incoming player and restores the outgoing gain. Same-album gapless playback skips the fade.
 
+All players render into one shared Java Sound line through `AudioOutputMixer`, so the system mixer shows a single Metrolist stream, including during crossfades. Each renderer writes to a voice of that line; volume and crossfade gain apply per voice at mix time, and overlapping voices pass through a soft limiter. The line opens at the sample rate of the first track it plays, and FFmpeg resamples later tracks to that rate and to stereo. It closes after a minute without players. If the device fails, every voice loses its line and the renderers reopen it through the usual recovery path.
+
 ## Linux login
 
 Embedded login requires WebKitGTK. Linux credentials require libsecret, `secret-tool`, `dbus-send` and a running Secret Service. Install these runtime dependencies through your distribution.
+
+On the X11 backend Wry wraps its container as a foreign GDK window, and GDK ignores focus events on foreign windows, so WebKitGTK never saw an active toplevel and hid the caret and focus styles in sign-in fields. `LinuxWebViewFocus` marks each Wry window inside a login dialog active while X input focus is inside it, on dialog focus changes and every 300 ms while the dialog is open. Pure Wayland sessions embed WebKitGTK as a GTK widget and do not need it. Login dialogs also keep a Cancel button and close on Escape because tiling compositors such as Hyprland draw no title-bar close button for these windows.
 
 Linux launchers default `WEBKIT_DISABLE_DMABUF_RENDERER` and `WEBKIT_DISABLE_COMPOSITING_MODE` to `1` to avoid black-window and GBM failures. Ordinary launchers preserve exported overrides; Flatpak forces both values.
 
@@ -110,11 +116,15 @@ Linux uses X11 or Xwayland when `DISPLAY` is set. When `WAYLAND_DISPLAY` or `$XD
 
 Scale setup runs before AWT window identity, URL-handler registration and Swing dispatcher initialization. In Wayland sessions under Xwayland, scale detection checks the compositor before toolkit environment variables, so a neutral `GDK_SCALE=1` cannot hide KDE's fractional output scale. Without compositor tools, detection uses `QT_SCALE_FACTOR`, the product of `GDK_SCALE` and `GDK_DPI_SCALE`, `XDG_SCALE`, Xft DPI from `xrdb -query`, or `[KScreen] ScaleFactor` in `kdeglobals`. Configuration follows `XDG_CONFIG_HOME`. X11 sessions also use these fallbacks.
 
-KDE's Xwayland clients use one global scale, the largest output scale. When `[KScreen] XwaylandClientsScale=false`, KWin scales legacy windows itself, so Metrolist leaves client density at 100% before applying the user's preset. See [KWin's Xwayland scale selection](https://github.com/KDE/kwin/blob/master/src/workspace.cpp). GNOME, Hyprland and Sway use per-monitor correction and monitor refresh. Native Wayland (Tao), Windows and macOS use the toolkit's density before applying the user's preset.
+KDE's Xwayland clients use one global scale, the largest output scale. When `[KScreen] XwaylandClientsScale=false`, KWin scales legacy windows itself, so Metrolist leaves client density at 100% before applying the user's preset. See [KWin's Xwayland scale selection](https://github.com/KDE/kwin/blob/master/src/workspace.cpp). GNOME and Hyprland use per-monitor correction and monitor refresh. Sway scales every Xwayland window by its output's scale itself, so Metrolist keeps client density at 100% there before applying the user's preset; `METROLIST_USE_WAYLAND=1` renders sharply at the output scale instead. Native Wayland (Tao), Windows and macOS use the toolkit's density before applying the user's preset.
+
+Hyprland is queried through its IPC socket, with `hyprctl` as a fallback when the socket is unavailable. Unless `xwayland:force_zero_scaling` is enabled, Hyprland scales Xwayland windows itself, so Metrolist keeps client density at 100% before applying the user's preset; enable the option for sharp rendering on scaled outputs. With zero scaling, Hyprland lays Xwayland outputs side by side at y = 0 in compositor order, using physical pixel sizes, so per-monitor correction matches windows against that layout instead of the Wayland output positions. See [Hyprland's Xwayland output arrangement](https://github.com/hyprwm/Hyprland/blob/main/src/state/MonitorPositionController.cpp). In a pure Wayland session the monitor cache keeps Hyprland's logical output layout and scales, which the automatic video cap reads.
 
 Disable Wayland scale fix bypasses Linux's automatic scale probes and per-window correction in Wayland sessions. It requires a restart because startup also configures the JVM and Skiko scale. It does not disable the user's Display density preset. X11 system-scale changes require a restart; Wayland monitor changes refresh while the app runs.
 
 X11 detection leaves automatic AWT scaling intact so saved window sizes, minimum sizes and fixed-size dialogs keep their native geometry. The user's density preset multiplies the toolkit density.
+
+In Wayland sessions AWT runs at a scale of 1 and Compose applies the detected density, so the main window and fixed-size dialogs multiply their sizes by the startup scale and the main window saves its size divided by it. A window moved to an output with another scale keeps its pixel size while its content follows the new density.
 
 ## Scrolling
 

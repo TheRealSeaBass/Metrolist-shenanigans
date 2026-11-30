@@ -1,0 +1,508 @@
+package com.metrolist.shared.playback.ffmpeg
+
+import com.metrolist.shared.youtube.playback.PlaybackEventKind
+import com.metrolist.shared.youtube.playback.PlaybackEventLog
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import javax.sound.sampled.AudioFormat
+import javax.sound.sampled.AudioSystem
+import javax.sound.sampled.Control
+import javax.sound.sampled.DataLine
+import javax.sound.sampled.FloatControl
+import javax.sound.sampled.Line
+import javax.sound.sampled.LineListener
+import javax.sound.sampled.LineUnavailableException
+import javax.sound.sampled.SourceDataLine
+import kotlin.concurrent.withLock
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.tanh
+
+class AudioOutputMixer internal constructor(
+    private val openLine: (AudioFormat, Int) -> SourceDataLine,
+    val channels: Int = 2,
+    private val idleCloseNanos: Long = TimeUnit.SECONDS.toNanos(60),
+) {
+    private val lock = ReentrantLock()
+    private val wake = lock.newCondition()
+    private val voices = ArrayList<Voice>()
+    private val chunks = ArrayDeque<Chunk>()
+    private val frameSize = channels * 2
+    private var format: AudioFormat? = null
+    private var sampleRate = 0
+    private var lineBufferFrames = 0
+    private var maxChunkFrames = 0
+    private var minChunkFrames = 0
+    private var line: SourceDataLine? = null
+    private var lineStarted = false
+    private var writtenFrames = 0L
+    private var lineOpens = 0
+    private var mixerThread: Thread? = null
+    private var idleSinceNanos = 0L
+    private var mixBuffer = FloatArray(0)
+    private var outputBuffer = ByteArray(0)
+    private var released = false
+
+    val outputLinesOpened: Int get() = lock.withLock { lineOpens }
+
+    val outputFormat: AudioFormat? get() = lock.withLock { format }
+
+    fun outputSampleRate(nativeRate: Int): Int =
+        lock.withLock {
+            if (sampleRate <= 0 && nativeRate > 0) adoptLocked(nativeRate)
+            sampleRate.takeIf { it > 0 } ?: nativeRate
+        }
+
+    fun openVoice(
+        requested: AudioFormat,
+        bufferSize: Int,
+    ): SourceDataLine =
+        lock.withLock {
+            check(!released) { "Audio output was released" }
+            if (line == null && voices.isEmpty() && isMixable(requested)) adoptLocked(requested.sampleRate.roundToInt())
+            val current = format
+            if (current == null || !requested.matches(current)) return@withLock null
+            ensureLineLocked(current)
+            Voice(current, bufferSize / frameSize * frameSize + lineBufferFrames * frameSize).also {
+                voices += it
+                ensureMixerThreadLocked()
+            }
+        } ?: openLine(requested, bufferSize)
+
+    fun release() {
+        lock.withLock {
+            released = true
+            voices.forEach { it.lose() }
+            voices.clear()
+            closeLineLocked()
+            wake.signalAll()
+        }
+    }
+
+    private fun isMixable(requested: AudioFormat): Boolean =
+        requested.encoding == AudioFormat.Encoding.PCM_SIGNED &&
+            requested.sampleSizeInBits == 16 &&
+            requested.channels == channels &&
+            !requested.isBigEndian &&
+            requested.sampleRate > 0f
+
+    private fun adoptLocked(rate: Int) {
+        if (rate == sampleRate) return
+        sampleRate = rate
+        format = AudioFormat(rate.toFloat(), 16, channels, true, false)
+        lineBufferFrames = rate / 10
+        maxChunkFrames = rate / 50
+        minChunkFrames = rate / 200
+        mixBuffer = FloatArray(maxChunkFrames * channels)
+        outputBuffer = ByteArray(maxChunkFrames * frameSize)
+    }
+
+    private fun ensureLineLocked(current: AudioFormat) {
+        if (line != null) return
+        val opened = openLine(current, lineBufferFrames * frameSize)
+        line = opened
+        lineStarted = false
+        lineOpens++
+        writtenFrames = runCatching { opened.longFramePosition }.getOrDefault(0L)
+        chunks.clear()
+        PlaybackEventLog.info(
+            PlaybackEventKind.PLAYER,
+            "Opened shared audio output.",
+            details =
+                mapOf(
+                    "sampleRate" to sampleRate.toString(),
+                    "channels" to channels.toString(),
+                    "bufferMs" to (lineBufferFrames * 1_000L / sampleRate).toString(),
+                ),
+        )
+    }
+
+    private fun ensureMixerThreadLocked() {
+        if (mixerThread?.isAlive == true) return
+        mixerThread =
+            Thread(::mixLoop, "AudioOutputMixer").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+    }
+
+    private fun mixLoop() {
+        var running = true
+        while (running) running = lock.withLock { mixOnceLocked() }
+    }
+
+    private fun mixOnceLocked(): Boolean {
+        val output = line
+        if (released || output == null) {
+            mixerThread = null
+            return false
+        }
+        var bufferedFrames = 0
+        for (voice in voices) {
+            if (voice.started) bufferedFrames = maxOf(bufferedFrames, voice.bufferedFrames)
+        }
+        if (bufferedFrames == 0) {
+            if (voices.isNotEmpty()) {
+                wake.await()
+                return true
+            }
+            val idleNanos = System.nanoTime() - idleSinceNanos
+            if (idleNanos < idleCloseNanos) {
+                wake.awaitNanos(idleCloseNanos - idleNanos)
+                return true
+            }
+            closeLineLocked()
+            sampleRate = 0
+            format = null
+            mixerThread = null
+            return false
+        }
+        val space =
+            try {
+                if (!output.isOpen) throw LineUnavailableException()
+                output.available() / frameSize
+            } catch (error: Exception) {
+                loseLineLocked(error)
+                return true
+            }
+        val wanted = minOf(bufferedFrames, maxChunkFrames)
+        val minimum = minOf(wanted, minChunkFrames)
+        if (space < minimum) {
+            wake.await(((minimum - space) * 1_000L / sampleRate).coerceIn(1L, 10L), TimeUnit.MILLISECONDS)
+            return true
+        }
+        val frames = minOf(space, wanted)
+        mixBuffer.fill(0f, 0, frames * channels)
+        val contributors = ArrayList<Voice>(2)
+        for (voice in voices) {
+            if (voice.started && voice.bufferedFrames > 0) {
+                voice.mixInto(mixBuffer, minOf(frames, voice.bufferedFrames))
+                contributors += voice
+            }
+        }
+        val limit = contributors.size > 1
+        var byteIndex = 0
+        for (index in 0 until frames * channels) {
+            val sample = if (limit) limitSample(mixBuffer[index]) else mixBuffer[index].roundToInt().coerceIn(-32_768, 32_767)
+            outputBuffer[byteIndex++] = sample.toByte()
+            outputBuffer[byteIndex++] = (sample shr 8).toByte()
+        }
+        try {
+            output.write(outputBuffer, 0, frames * frameSize)
+            if (!lineStarted) {
+                output.start()
+                lineStarted = true
+            }
+        } catch (error: Exception) {
+            loseLineLocked(error)
+            return true
+        }
+        chunks.addLast(
+            Chunk(
+                writtenFrames,
+                Array(contributors.size) { contributors[it] },
+                IntArray(contributors.size) { contributors[it].lastMixedFrames },
+            ),
+        )
+        writtenFrames += frames
+        pruneChunksLocked()
+        wake.signalAll()
+        return true
+    }
+
+    private fun limitSample(sample: Float): Int {
+        val magnitude = abs(sample)
+        if (magnitude <= LIMITER_KNEE) return sample.roundToInt()
+        val limited = LIMITER_KNEE + LIMITER_RANGE * tanh((magnitude - LIMITER_KNEE) / LIMITER_RANGE)
+        return (if (sample < 0f) -limited else limited).roundToInt().coerceIn(-32_768, 32_767)
+    }
+
+    private fun headFrameLocked(): Long? = line?.let { runCatching { it.longFramePosition }.getOrNull() }
+
+    private fun pruneChunksLocked(head: Long? = headFrameLocked()) {
+        if (head == null) return
+        while (chunks.isNotEmpty() && chunks.first().lastFrame <= head) chunks.removeFirst()
+    }
+
+    private fun inFlightFramesLocked(voice: Voice): Long {
+        val head = headFrameLocked() ?: return 0L
+        pruneChunksLocked(head)
+        var total = 0L
+        for (chunk in chunks) {
+            val end = chunk.start + chunk.framesOf(voice)
+            if (end > head) total += end - maxOf(head, chunk.start)
+        }
+        return total
+    }
+
+    private fun forgetInFlightLocked(voice: Voice) {
+        for (chunk in chunks) chunk.forget(voice)
+    }
+
+    private fun stopLineIfIdleLocked() {
+        if (voices.any { it.started }) return
+        val output = line ?: return
+        if (lineStarted) {
+            runCatching { output.stop() }
+            lineStarted = false
+        }
+    }
+
+    private fun startLineLocked() {
+        val output = line ?: return
+        if (!lineStarted && chunks.isNotEmpty()) {
+            runCatching { output.start() }
+            lineStarted = true
+        }
+    }
+
+    private fun flushLineLocked() {
+        val output = line ?: return
+        chunks.clear()
+        runCatching { output.flush() }
+        writtenFrames = runCatching { output.longFramePosition }.getOrDefault(writtenFrames)
+    }
+
+    private fun closeLineLocked() {
+        val output = line ?: return
+        line = null
+        lineStarted = false
+        chunks.clear()
+        runCatching {
+            output.flush()
+            output.stop()
+            output.close()
+        }
+    }
+
+    private fun loseLineLocked(error: Exception) {
+        PlaybackEventLog.warn(
+            PlaybackEventKind.PLAYER,
+            "Shared audio output failed; voices will reopen it.",
+            details = mapOf("failureType" to (error::class.simpleName ?: "unknown")),
+        )
+        voices.forEach { it.lose() }
+        voices.clear()
+        closeLineLocked()
+    }
+
+    private class Chunk(
+        val start: Long,
+        private val voices: Array<Voice?>,
+        private val frames: IntArray,
+    ) {
+        val lastFrame: Long = start + (frames.maxOrNull() ?: 0)
+
+        fun framesOf(voice: Voice): Int {
+            for (index in voices.indices) {
+                if (voices[index] === voice) return frames[index]
+            }
+            return 0
+        }
+
+        fun forget(voice: Voice) {
+            for (index in voices.indices) {
+                if (voices[index] === voice) {
+                    voices[index] = null
+                    frames[index] = 0
+                }
+            }
+        }
+    }
+
+    private inner class GainControl(
+        private val voice: Voice,
+    ) : FloatControl(Type.MASTER_GAIN, MIN_GAIN_DB, 0f, 0.01f, -1, 0f, "dB") {
+        override fun setValue(newValue: Float) {
+            super.setValue(newValue)
+            val gain = if (newValue <= MIN_GAIN_DB) 0f else 10f.pow(newValue / 20f)
+            lock.withLock { voice.targetGain = gain }
+        }
+    }
+
+    private inner class Voice(
+        private val voiceFormat: AudioFormat,
+        private val capacity: Int,
+    ) : SourceDataLine {
+        private val ring = ByteArray(capacity)
+        private val info = DataLine.Info(SourceDataLine::class.java, voiceFormat, capacity)
+        private val gainControl = GainControl(this)
+        private var readIndex = 0
+        private var writeIndex = 0
+        private var bufferedBytes = 0
+        private var consumedFrames = 0L
+        private var appliedGain = 1f
+        private var open = true
+        var started = false
+        var targetGain = 1f
+        var lastMixedFrames = 0
+
+        val bufferedFrames: Int get() = bufferedBytes / frameSize
+
+        fun lose() {
+            open = false
+            started = false
+            clearLocked()
+        }
+
+        private fun clearLocked() {
+            bufferedBytes = 0
+            readIndex = 0
+            writeIndex = 0
+        }
+
+        fun mixInto(
+            target: FloatArray,
+            frames: Int,
+        ) {
+            val from = appliedGain
+            val to = targetGain
+            var index = 0
+            for (frame in 0 until frames) {
+                val gain = if (from == to) to else from + (to - from) * (frame + 1) / frames
+                for (channel in 0 until channels) {
+                    val low = ring[readIndex].toInt() and 0xFF
+                    val high = ring[readIndex + 1].toInt()
+                    val sample = ((high shl 8) or low).toFloat()
+                    target[index++] += if (gain == 1f) sample else sample * gain
+                    readIndex += 2
+                    if (readIndex == capacity) readIndex = 0
+                }
+            }
+            appliedGain = to
+            bufferedBytes -= frames * frameSize
+            consumedFrames += frames
+            lastMixedFrames = frames
+        }
+
+        private fun freeBytesLocked(): Int = (capacity - bufferedBytes - inFlightFramesLocked(this).toInt() * frameSize).coerceAtLeast(0)
+
+        override fun write(
+            b: ByteArray,
+            off: Int,
+            len: Int,
+        ): Int =
+            lock.withLock {
+                if (!open) return@withLock 0
+                val count = minOf(len, freeBytesLocked()) / frameSize * frameSize
+                var copied = 0
+                while (copied < count) {
+                    val run = minOf(count - copied, capacity - writeIndex)
+                    System.arraycopy(b, off + copied, ring, writeIndex, run)
+                    writeIndex = (writeIndex + run) % capacity
+                    copied += run
+                }
+                bufferedBytes += count
+                if (count > 0) wake.signalAll()
+                count
+            }
+
+        override fun available(): Int = lock.withLock { if (open) freeBytesLocked() else 0 }
+
+        override fun getBufferSize(): Int = capacity
+
+        override fun start() {
+            lock.withLock {
+                if (!open || started) return@withLock
+                started = true
+                startLineLocked()
+                wake.signalAll()
+            }
+        }
+
+        override fun stop() {
+            lock.withLock {
+                if (!started) return@withLock
+                started = false
+                stopLineIfIdleLocked()
+            }
+        }
+
+        override fun flush() {
+            lock.withLock {
+                clearLocked()
+                if (voices.any { it !== this && inFlightFramesLocked(it) > 0L }) {
+                    forgetInFlightLocked(this)
+                } else {
+                    flushLineLocked()
+                }
+            }
+        }
+
+        override fun drain() {
+            lock.withLock {
+                while (open && started && (bufferedBytes > 0 || inFlightFramesLocked(this) > 0L)) {
+                    wake.await(10, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+
+        override fun close() {
+            lock.withLock {
+                val wasOpen = open
+                open = false
+                started = false
+                clearLocked()
+                if (!voices.remove(this) || !wasOpen) return@withLock
+                if (voices.isEmpty()) {
+                    flushLineLocked()
+                    stopLineIfIdleLocked()
+                    idleSinceNanos = System.nanoTime()
+                } else {
+                    forgetInFlightLocked(this)
+                    stopLineIfIdleLocked()
+                }
+                wake.signalAll()
+            }
+        }
+
+        override fun open(
+            format: AudioFormat,
+            bufferSize: Int,
+        ) = Unit
+
+        override fun open(format: AudioFormat) = Unit
+
+        override fun open() = Unit
+
+        override fun isOpen(): Boolean = lock.withLock { open }
+
+        override fun isActive(): Boolean = lock.withLock { open && started }
+
+        override fun isRunning(): Boolean = lock.withLock { open && started }
+
+        override fun getFormat(): AudioFormat = voiceFormat
+
+        override fun getFramePosition(): Int = longFramePosition.toInt()
+
+        override fun getLongFramePosition(): Long = lock.withLock { (consumedFrames - inFlightFramesLocked(this)).coerceAtLeast(0L) }
+
+        override fun getMicrosecondPosition(): Long = longFramePosition * 1_000_000L / voiceFormat.sampleRate.roundToInt()
+
+        override fun getLevel(): Float = AudioSystem.NOT_SPECIFIED.toFloat()
+
+        override fun getLineInfo(): Line.Info = info
+
+        override fun getControls(): Array<Control> = arrayOf(gainControl)
+
+        override fun isControlSupported(control: Control.Type): Boolean = control == FloatControl.Type.MASTER_GAIN
+
+        override fun getControl(control: Control.Type): Control =
+            if (control == FloatControl.Type.MASTER_GAIN) gainControl else throw IllegalArgumentException(control.toString())
+
+        override fun addLineListener(listener: LineListener) = Unit
+
+        override fun removeLineListener(listener: LineListener) = Unit
+    }
+
+    companion object {
+        private const val MIN_GAIN_DB = -80f
+        private const val FULL_SCALE = 32_767f
+        private const val LIMITER_KNEE = FULL_SCALE * 0.89f
+        private const val LIMITER_RANGE = FULL_SCALE - LIMITER_KNEE
+
+        val shared: AudioOutputMixer by lazy { AudioOutputMixer(::openAudioLine) }
+    }
+}

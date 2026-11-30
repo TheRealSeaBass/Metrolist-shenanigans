@@ -5,6 +5,7 @@
 
 package com.metrolist.desktop.utils
 
+import com.metrolist.desktop.window.readHyprlandResponse
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.utils.XdgUtils
 import com.metrolist.shared.utils.headlessDisplaySizes
@@ -19,6 +20,8 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.Properties
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -39,6 +42,7 @@ object WaylandScale {
     private val probeBudget = ThreadLocal<ProbeBudget>()
     private val monitorCache = AtomicReference<List<Monitor>>(emptyList())
     private val fallbackScale = AtomicReference<Float?>(null)
+    private val geometryScale = AtomicReference(1f)
     private var watcherThread: Thread? = null
     private val monitorWatcher = MonitorRefreshWatcher()
     private val outputPattern = Regex("""Output:.*?(?=Output:|\z)""", RegexOption.DOT_MATCHES_ALL)
@@ -87,6 +91,7 @@ object WaylandScale {
             }
         if (scale != null && scale in 0.1f..10.0f) {
             applyScaleProperties(scale, forceScale, isWayland())
+            if (isWayland() && forceScale == null) geometryScale.set(scale)
             fallbackScale.set(scale)
             applied = true
             log("Applied Wayland scale: $scale")
@@ -96,6 +101,8 @@ object WaylandScale {
 
         if (isWayland()) startMonitorWatcher()
     }
+
+    fun windowGeometryScale(): Float = geometryScale.get()
 
     internal fun applyScaleProperties(
         scale: Float,
@@ -321,7 +328,8 @@ object WaylandScale {
     }
 
     fun refreshMonitorCache() {
-        val desktop = System.getenv("XDG_CURRENT_DESKTOP")?.lowercase() ?: ""
+        val environment = System.getenv()
+        val desktop = environment["XDG_CURRENT_DESKTOP"]?.lowercase() ?: ""
         if (desktop.contains("gnome")) {
             queryGnomeState()?.let { updateMonitorCache(parseGnomeMonitors(it)) }
             return
@@ -330,51 +338,115 @@ object WaylandScale {
             withProbeBudget { detectScale() }?.let(fallbackScale::set)
             return
         }
-        val json =
-            if (desktop.contains("hyprland")) {
-                runCommand("hyprctl", "monitors", "-j")
-            } else if (desktop.contains("sway")) {
-                runCommand("swaymsg", "-t", "get_outputs")
-            } else {
-                null
-            }
-
-        if (json != null) {
-            runCatching { parseJsonMonitors(json, desktop.contains("sway")) }.getOrNull()?.let(::updateMonitorCache)
+        if (isHyprland(environment)) {
+            queryHyprlandMonitors(environment)?.let(::updateMonitorCache)
+            return
+        }
+        if (desktop.contains("sway")) {
+            runCommand("swaymsg", "-t", "get_outputs")
+                ?.let { runCatching { parseSwayMonitors(it) }.getOrNull() }
+                ?.map { if (nativeWaylandActive) it else it.copy(scale = 1f) }
+                ?.let(::updateMonitorCache)
         }
     }
 
-    internal fun parseJsonMonitors(
-        output: String,
-        sway: Boolean,
-    ): List<Monitor> =
+    internal fun parseSwayMonitors(output: String): List<Monitor> =
         Json.parseToJsonElement(output).jsonArray.mapNotNull { element ->
             val monitor = element as? JsonObject ?: return@mapNotNull null
-            if (monitor["disabled"]?.jsonPrimitive?.booleanOrNull == true ||
-                monitor["active"]?.jsonPrimitive?.booleanOrNull == false
-            ) {
-                return@mapNotNull null
-            }
-            val geometry = if (sway) monitor["rect"] as? JsonObject ?: return@mapNotNull null else monitor
+            if (monitor["active"]?.jsonPrimitive?.booleanOrNull == false) return@mapNotNull null
+            val geometry = monitor["rect"] as? JsonObject ?: return@mapNotNull null
             val scale =
                 monitor["scale"]?.jsonPrimitive?.floatOrNull?.takeIf { it.isFinite() && it > 0f }
                     ?: return@mapNotNull null
             val x = geometry["x"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
             val y = geometry["y"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
-            var width = geometry["width"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
-            var height = geometry["height"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
-            if (!sway) {
-                if ((monitor["transform"]?.jsonPrimitive?.intOrNull ?: 0) % 2 != 0) {
-                    val previousWidth = width
-                    width = height
-                    height = previousWidth
-                }
-                width = (width / scale).roundToInt()
-                height = (height / scale).roundToInt()
-            }
+            val width = geometry["width"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+            val height = geometry["height"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
             if (width <= 0 || height <= 0) return@mapNotNull null
             Monitor(x, y, width, height, scale)
         }
+
+    internal fun parseHyprlandXwaylandMonitors(
+        output: String,
+        zeroScaling: Boolean,
+    ): List<Monitor> {
+        var offset = 0.0
+        return Json.parseToJsonElement(output).jsonArray.mapNotNull { element ->
+            val monitor = element as? JsonObject ?: return@mapNotNull null
+            val scale =
+                monitor["scale"]?.jsonPrimitive?.floatOrNull?.takeIf { it.isFinite() && it > 0f }
+                    ?: return@mapNotNull null
+            val pixelWidth = monitor["width"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: return@mapNotNull null
+            val pixelHeight = monitor["height"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: return@mapNotNull null
+            val rotated = (monitor["transform"]?.jsonPrimitive?.intOrNull ?: 0) % 2 != 0
+            val divisor = if (zeroScaling) 1.0 else scale.toDouble()
+            val width = (if (rotated) pixelHeight else pixelWidth) / divisor
+            val height = (if (rotated) pixelWidth else pixelHeight) / divisor
+            val x = offset
+            offset += width
+            if (monitor["disabled"]?.jsonPrimitive?.booleanOrNull == true) return@mapNotNull null
+            Monitor(x.roundToInt(), 0, width.roundToInt(), height.roundToInt(), if (zeroScaling) scale else 1f)
+        }
+    }
+
+    internal fun parseHyprlandMonitors(output: String): List<Monitor> =
+        Json.parseToJsonElement(output).jsonArray.mapNotNull { element ->
+            val monitor = element as? JsonObject ?: return@mapNotNull null
+            if (monitor["disabled"]?.jsonPrimitive?.booleanOrNull == true) return@mapNotNull null
+            val scale =
+                monitor["scale"]?.jsonPrimitive?.floatOrNull?.takeIf { it.isFinite() && it > 0f }
+                    ?: return@mapNotNull null
+            val pixelWidth = monitor["width"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: return@mapNotNull null
+            val pixelHeight = monitor["height"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: return@mapNotNull null
+            val rotated = (monitor["transform"]?.jsonPrimitive?.intOrNull ?: 0) % 2 != 0
+            Monitor(
+                monitor["x"]?.jsonPrimitive?.intOrNull ?: 0,
+                monitor["y"]?.jsonPrimitive?.intOrNull ?: 0,
+                ((if (rotated) pixelHeight else pixelWidth) / scale).roundToInt(),
+                ((if (rotated) pixelWidth else pixelHeight) / scale).roundToInt(),
+                scale,
+            )
+        }
+
+    internal fun parseHyprlandOptionEnabled(output: String): Boolean? {
+        val option = runCatching { Json.parseToJsonElement(output) as? JsonObject }.getOrNull() ?: return null
+        option["int"]?.jsonPrimitive?.intOrNull?.let { return it != 0 }
+        return option["bool"]?.jsonPrimitive?.booleanOrNull
+    }
+
+    private fun queryHyprlandMonitors(
+        environment: Map<String, String>,
+        query: (String, List<String>) -> String? = { command, arguments -> runCommand(command, *arguments.toTypedArray()) },
+    ): List<Monitor>? {
+        val socket = hyprlandSocket(environment)
+        val request = { arguments: List<String> ->
+            if (socket != null) {
+                runCatching { readHyprlandResponse(socket, "j/${arguments.joinToString(" ")}") }.getOrNull()
+            } else {
+                query("hyprctl", arguments + "-j")
+            }
+        }
+        val output = request(listOf("monitors")) ?: return null
+        val monitors =
+            if (nativeWaylandActive) {
+                runCatching { parseHyprlandMonitors(output) }.getOrNull()
+            } else {
+                val zeroScaling =
+                    request(listOf("getoption", "xwayland:force_zero_scaling"))?.let(::parseHyprlandOptionEnabled) ?: return null
+                runCatching { parseHyprlandXwaylandMonitors(output, zeroScaling) }.getOrNull()
+            }
+        return monitors?.takeIf(List<Monitor>::isNotEmpty)
+    }
+
+    private fun hyprlandSocket(environment: Map<String, String>): Path? {
+        val signature = environment["HYPRLAND_INSTANCE_SIGNATURE"]?.takeIf(String::isNotBlank) ?: return null
+        val runtime = environment["XDG_RUNTIME_DIR"]?.takeIf(String::isNotBlank) ?: return null
+        return runCatching { Path.of(runtime, "hypr", signature, ".socket.sock") }.getOrNull()?.takeIf(Files::exists)
+    }
+
+    private fun isHyprland(environment: Map<String, String>): Boolean =
+        !environment["HYPRLAND_INSTANCE_SIGNATURE"].isNullOrBlank() ||
+            environment["XDG_CURRENT_DESKTOP"]?.lowercase()?.contains("hyprland") == true
 
     internal fun parseKScreenMonitors(output: String): List<Monitor> =
         outputPattern
@@ -479,14 +551,15 @@ object WaylandScale {
         val kdeConfig = if (isKde(environment)) readConfig() else null
         // With client scaling disabled, KWin scales the Xwayland buffer itself.
         if (wayland && configValue(kdeConfig, "KScreen", "XwaylandClientsScale") == "false") return 1f
+        // Sway scales every Xwayland window by its output's scale itself.
+        if (wayland && desktop.contains("sway")) return 1f
 
         if (wayland) {
             val compositorScale =
                 when {
                     desktop.contains("gnome") -> detectScaleFromGnome(query)
-                    desktop.contains("hyprland") -> detectScaleFromHyprland { query("hyprctl", listOf("monitors", "-j")) }
+                    isHyprland(environment) -> detectScaleFromHyprland(environment, query)
                     isKde(environment) -> detectScaleFromKScreen { query("kscreen-doctor", listOf("-o")) }
-                    desktop.contains("sway") -> detectScaleFromSway { query("swaymsg", listOf("-t", "get_outputs")) }
                     else -> null
                 }
             compositorScale?.let { return it }
@@ -549,10 +622,13 @@ object WaylandScale {
         return null
     }
 
-    internal fun detectScaleFromHyprland(query: () -> String? = { runCommand("hyprctl", "monitors", "-j") }): Float? {
-        val monitors = query()?.let { runCatching { parseJsonMonitors(it, sway = false) }.getOrNull() } ?: return null
+    internal fun detectScaleFromHyprland(
+        environment: Map<String, String>,
+        query: (String, List<String>) -> String?,
+    ): Float? {
+        val monitors = queryHyprlandMonitors(environment, query) ?: return null
         updateMonitorCache(monitors)
-        return monitors.maxOfOrNull { it.scale }
+        return monitors.maxOf { it.scale }
     }
 
     private fun detectScaleFromGsettings(query: () -> String?): Float? =
@@ -567,14 +643,6 @@ object WaylandScale {
     private fun detectScaleFromWlrRandr(query: () -> String?): Float? =
         query()?.let {
             Regex("""scale:\s*([\d.]+)""")
-                .findAll(it)
-                .mapNotNull { m -> parseScale(m.groupValues[1]) }
-                .maxOrNull()
-        }
-
-    private fun detectScaleFromSway(query: () -> String?): Float? =
-        query()?.let {
-            Regex(""""scale"\s*:\s*([\d.]+)""")
                 .findAll(it)
                 .mapNotNull { m -> parseScale(m.groupValues[1]) }
                 .maxOrNull()

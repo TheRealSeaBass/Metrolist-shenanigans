@@ -42,8 +42,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.rememberDialogState
 import com.metrolist.desktop.ui.DesktopDensityProvider
+import com.metrolist.desktop.ui.rememberScaledDialogState
 import com.metrolist.desktop.window.ClearWindowContentOnDispose
 import com.metrolist.desktop.window.DesktopDialogWindow
 import com.metrolist.shared.db.entities.PlaylistEntity
@@ -92,7 +92,7 @@ internal fun SpotifyPlaylistPickerDialog(
     DesktopDialogWindow(
         onCloseRequest = onDismissRequest,
         title = title,
-        state = rememberDialogState(width = 760.dp, height = 720.dp),
+        state = rememberScaledDialogState(width = 760.dp, height = 720.dp),
         visible = true,
     ) {
         ClearWindowContentOnDispose(awtDialog)
@@ -248,7 +248,7 @@ internal fun SpotifyPlaylistPreviewDialog(
                 playlists.size,
                 stringResource(Res.string.import_provider_spotify),
             ),
-        state = rememberDialogState(width = 980.dp, height = 760.dp),
+        state = rememberScaledDialogState(width = 980.dp, height = 760.dp),
         visible = true,
     ) {
         ClearWindowContentOnDispose(awtDialog)
@@ -435,7 +435,7 @@ internal fun SpotifyDestinationDialog(
     DesktopDialogWindow(
         onCloseRequest = onDismissRequest,
         title = stringResource(Res.string.spotify_import_choose_destination),
-        state = rememberDialogState(width = 620.dp, height = 680.dp),
+        state = rememberScaledDialogState(width = 620.dp, height = 680.dp),
         visible = true,
     ) {
         ClearWindowContentOnDispose(awtDialog)

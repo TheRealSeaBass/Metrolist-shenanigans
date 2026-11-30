@@ -15,6 +15,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.window.DialogState
+import androidx.compose.ui.window.rememberDialogState
 import com.metrolist.desktop.utils.WaylandScale
 import com.metrolist.desktop.window.DesktopWindowScope
 import com.metrolist.shared.settings.DensityScale
@@ -28,6 +31,15 @@ import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.beans.PropertyChangeListener
 import kotlin.time.Duration.Companion.milliseconds
+
+@Composable
+fun rememberScaledDialogState(
+    width: Dp,
+    height: Dp,
+): DialogState {
+    val scale = remember { WaylandScale.windowGeometryScale() }
+    return rememberDialogState(width = width * scale, height = height * scale)
+}
 
 @Composable
 fun DesktopWindowScope.DesktopDensityProvider(content: @Composable () -> Unit) {
