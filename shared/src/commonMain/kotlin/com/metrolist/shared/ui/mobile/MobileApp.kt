@@ -58,7 +58,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
@@ -423,10 +422,15 @@ fun MobileApp(
             else -> MobileRoute.Home
         }.takeIf { it in visibleTabRoutes } ?: visibleTabRoutes.first()
     var selectedTab by remember { mutableStateOf(defaultTab) }
+    val downloadsTitle = stringResource(Res.string.downloaded)
     val routeStack =
         remember {
             mutableStateListOf<MobileRouteEntry>().apply {
-                initialSettingsPage?.let { add(MobileRouteEntry(MobileRoute.Settings(initialPage = it))) }
+                if (initialSettingsPage != null) {
+                    add(MobileRouteEntry(MobileRoute.Settings(initialPage = initialSettingsPage)))
+                } else if (Settings.shared.defaultOpenTab == "DOWNLOADS" && MobileRoute.Library in visibleTabRoutes) {
+                    add(MobileRouteEntry(MobileRoute.SongCollection("downloaded", downloadsTitle)))
+                }
             }
         }
     val containers = remember { NavigationContainerState() }
@@ -742,16 +746,11 @@ fun MobileApp(
     }
 
     val adaptiveLayout =
-        currentAdaptiveLayout(AdaptiveFormFactor.TOUCH, forceBottomNavBar = Settings.shared.forceBottomNavBar).let { layout ->
-            if (!layout.navigationSuiteType.isNavigationBar) return@let layout
-            val navType =
-                if (Settings.shared.slimNavBar) {
-                    NavigationSuiteType.ShortNavigationBarCompact
-                } else {
-                    NavigationSuiteType.NavigationBar
-                }
-            layout.copy(navigationSuiteType = navType)
-        }
+        currentAdaptiveLayout(
+            AdaptiveFormFactor.TOUCH,
+            forceBottomNavBar = Settings.shared.forceBottomNavBar,
+            slimNavBar = Settings.shared.slimNavBar,
+        )
     val navigationItems: List<AdaptiveNavigationItem<MobileRoute>> =
         listOf(
             AdaptiveNavigationItem<MobileRoute>(
@@ -972,7 +971,10 @@ fun MobileApp(
                                 Modifier
                                     .fillMaxWidth()
                                     .then(
-                                        if (isModernMiniPlayer && routeStack.isNotEmpty()) {
+                                        // Without a bar below it, the mini player keeps clear of the home indicator itself.
+                                        if (isModernMiniPlayer &&
+                                            (routeStack.isNotEmpty() || !adaptiveLayout.navigationSuiteType.isNavigationBar)
+                                        ) {
                                             Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
                                         } else {
                                             Modifier
@@ -1104,8 +1106,8 @@ fun MobileApp(
                                                 listState = homeListState,
                                                 onLoadMore = homeViewModel::loadMoreSections,
                                                 modifier = Modifier.fillMaxSize(),
-                                                header = {
-                                                    if (!homeState.error.isNullOrBlank()) {
+                                                header = { _ ->
+                                                    if (homeState.error != null) {
                                                         item(key = "home_error") {
                                                             Column(
                                                                 Modifier.fillMaxWidth().padding(24.dp),

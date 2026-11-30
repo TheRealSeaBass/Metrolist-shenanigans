@@ -5,9 +5,6 @@
 
 package com.metrolist.android.ui.screens.settings
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -21,6 +18,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.metrolist.android.LocalMiniPlayerBottomInset
 import com.metrolist.android.playback.LocalPlayerConnection
 import com.metrolist.android.ui.screens.rememberDeviceConnectSettingsHost
+import com.metrolist.android.utils.copyToClipboard
 import com.metrolist.shared.discord.DiscordRpcManager
 import com.metrolist.shared.discord.openDiscordUrl
 import com.metrolist.shared.generated.resources.Res
@@ -92,16 +90,7 @@ fun IntegrationsScreen(
                 onOpenUrl = { url -> runCatching { context.openDiscordUrl(url) } },
                 onCopyText = { label, text -> context.copyToClipboard(label, text, copiedMessage) },
                 onMessage = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() },
+                carLightsContent = { onBack -> CarLightsScreen(onNavigateBack = onBack) },
             ),
     )
-}
-
-private fun Context.copyToClipboard(
-    label: String,
-    text: String,
-    copiedMessage: String,
-) {
-    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
-    Toast.makeText(this, copiedMessage, Toast.LENGTH_SHORT).show()
 }

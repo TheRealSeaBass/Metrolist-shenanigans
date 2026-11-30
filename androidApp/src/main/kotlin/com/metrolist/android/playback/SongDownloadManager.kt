@@ -200,8 +200,6 @@ class SongDownloadManager(
             added
         }
 
-    internal fun trackedPlaylistIds(): Set<String> = synchronized(queueLock) { readTrackedPlaylistIds() }
-
     fun isTrackingPlaylist(playlistId: String): Boolean = DownloadedPlaylists.contains(playlistId)
 
     private fun readTrackedPlaylistIds(): Set<String> = DownloadedPlaylists.ids()
@@ -267,19 +265,18 @@ class SongDownloadManager(
                 }
                 showAggregateNotification(force = true)
                 transferStarted = true
-                downloadWithResourceRefresh(
-                    resolve = { refresh -> resolve(song, refresh) },
-                    isCancelled = { task.control.isCancelled },
-                ) { resource ->
-                    audioCacheManager.downloadSong(
-                        song = song,
-                        resource = resource,
-                        control = task.control,
-                    ) { downloadedBytes, totalBytes ->
-                        task.downloadedBytes = downloadedBytes
-                        task.totalBytes = totalBytes
-                        publishProgress(task)
-                        showAggregateNotification()
+                val onProgress: (Long, Long?) -> Unit = { downloadedBytes, totalBytes ->
+                    task.downloadedBytes = downloadedBytes
+                    task.totalBytes = totalBytes
+                    publishProgress(task)
+                    showAggregateNotification()
+                }
+                if (!downloadFromCache(song, task.control, onProgress)) {
+                    downloadWithResourceRefresh(
+                        resolve = { refresh -> resolve(song, refresh) },
+                        isCancelled = { task.control.isCancelled },
+                    ) { resource ->
+                        audioCacheManager.downloadSong(song = song, resource = resource, control = task.control, onProgress = onProgress)
                     }
                 }
                 synchronized(queueLock) {
@@ -445,6 +442,22 @@ class SongDownloadManager(
             NotificationManagerCompat.from(context).cancel(PAUSED_NOTIFICATION_ID)
         }
     }
+
+    // A complete cache entry needs no stream, so it downloads offline too; a failed copy falls back to downloading.
+    private suspend fun downloadFromCache(
+        song: SongItem,
+        control: AudioDownloadControl,
+        onProgress: (Long, Long?) -> Unit,
+    ): Boolean =
+        try {
+            audioCacheManager.downloadCachedSong(song, control, onProgress)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (control.isCancelled) throw e
+            Timber.tag(TAG).w(e, "cached audio could not be saved as a download songId=%s", song.id)
+            false
+        }
 
     private suspend fun resolvePlaybackResource(
         song: SongItem,
@@ -635,8 +648,6 @@ internal suspend fun <T : Any> downloadWithResourceRefresh(
     }
     throw checkNotNull(lastFailure)
 }
-
-internal fun trackablePlaylistId(playlistId: String): String? = trackedDownloadPlaylistId(playlistId)
 
 private const val DOWNLOAD_RESOURCE_ATTEMPTS = 2
 

@@ -479,24 +479,13 @@ class MediaSessionPlayer(
                 musicPlayer.wantsPlaybackState,
                 musicPlayer.playbackStateFlow,
                 musicPlayer.playbackTransitionPending,
-            ) { _, _, _, _ -> Triple(isPlaying, playbackState, playWhenReady) }
-                .distinctUntilChanged()
-                .collect { state ->
-                    val previous = publishedPlaybackState
-                    publishedPlaybackState = state
-                    listeners.forEach {
-                        if (previous?.first != state.first) it.onIsPlayingChanged(state.first)
-                        if (previous?.second != state.second) it.onPlaybackStateChanged(state.second)
-                        if (previous?.third !=
-                            state.third
-                        ) {
-                            it.onPlayWhenReadyChanged(state.third, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
-                        }
-                    }
-                }
+            ) { _, _, _, _ -> }
+                .collect { publishPlaybackState() }
         }
         scope.launch {
             musicPlayer.currentSong.collectLatest {
+                // Media3 may repost a stale notification if it sees cleared metadata before the stop's idle state.
+                publishPlaybackState()
                 listeners.forEach {
                     it.onMediaItemTransition(getCurrentMediaItem(), Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
                     it.onMediaMetadataChanged(getMediaMetadata())
@@ -658,6 +647,20 @@ class MediaSessionPlayer(
             onRemoteSeek(position)
         } else {
             musicPlayer.seekTo(position, source)
+        }
+    }
+
+    private fun publishPlaybackState() {
+        val state = Triple(isPlaying, playbackState, playWhenReady)
+        val previous = publishedPlaybackState
+        if (previous == state) return
+        publishedPlaybackState = state
+        listeners.forEach {
+            if (previous?.first != state.first) it.onIsPlayingChanged(state.first)
+            if (previous?.second != state.second) it.onPlaybackStateChanged(state.second)
+            if (previous?.third != state.third) {
+                it.onPlayWhenReadyChanged(state.third, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            }
         }
     }
 
@@ -970,7 +973,7 @@ class MediaSessionPlayer(
         if (isPlaybackLockedProvider()) return
         if (interceptDeviceConnect(DcPlaybackCommand(DcPlaybackAction.PREVIOUS))) return
         getPreviousMediaItemIndex().takeUnless { it == C.INDEX_UNSET }?.let {
-            musicPlayer.skipToQueueItem(it, resumePlayback = musicPlayer.wantsPlayback)
+            musicPlayer.skipToQueueItem(it, resumePlayback = musicPlayer.wantsPlayback, backward = true)
         }
     }
 
@@ -1460,19 +1463,19 @@ class MediaSessionPlayer(
     override fun getSurfaceSize(): androidx.media3.common.util.Size = androidx.media3.common.util.Size.UNKNOWN
 
     override fun increaseDeviceVolume() {
-        setDeviceVolume(getDeviceVolume() + 5, 0)
+        setDeviceVolume(getDeviceVolume() + Settings.shared.castVolumeStep, 0)
     }
 
     override fun increaseDeviceVolume(flags: Int) {
-        setDeviceVolume(getDeviceVolume() + 5, flags)
+        setDeviceVolume(getDeviceVolume() + Settings.shared.castVolumeStep, flags)
     }
 
     override fun decreaseDeviceVolume() {
-        setDeviceVolume(getDeviceVolume() - 5, 0)
+        setDeviceVolume(getDeviceVolume() - Settings.shared.castVolumeStep, 0)
     }
 
     override fun decreaseDeviceVolume(flags: Int) {
-        setDeviceVolume(getDeviceVolume() - 5, flags)
+        setDeviceVolume(getDeviceVolume() - Settings.shared.castVolumeStep, flags)
     }
 
     override fun setAudioAttributes(
