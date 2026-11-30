@@ -344,7 +344,7 @@ internal fun desktopRemainingOutputMs(
     positionMs: Long,
     durationMs: Long,
     speed: Float,
-): Long = ((durationMs - positionMs).coerceAtLeast(0L) / speed).toLong()
+): Long = if (durationMs <= 0L) Long.MAX_VALUE else ((durationMs - positionMs).coerceAtLeast(0L) / speed).toLong()
 
 internal class DesktopCrossfadeClock(
     private var lastPositionMs: Long,
