@@ -42,6 +42,7 @@ object WaylandScale {
     private val probeBudget = ThreadLocal<ProbeBudget>()
     private val monitorCache = AtomicReference<List<Monitor>>(emptyList())
     private val fallbackScale = AtomicReference<Float?>(null)
+    private val geometryScale = AtomicReference(1f)
     private var watcherThread: Thread? = null
     private val monitorWatcher = MonitorRefreshWatcher()
     private val outputPattern = Regex("""Output:.*?(?=Output:|\z)""", RegexOption.DOT_MATCHES_ALL)
@@ -90,6 +91,7 @@ object WaylandScale {
             }
         if (scale != null && scale in 0.1f..10.0f) {
             applyScaleProperties(scale, forceScale, isWayland())
+            if (isWayland() && forceScale == null) geometryScale.set(scale)
             fallbackScale.set(scale)
             applied = true
             log("Applied Wayland scale: $scale")
@@ -99,6 +101,8 @@ object WaylandScale {
 
         if (isWayland()) startMonitorWatcher()
     }
+
+    fun windowGeometryScale(): Float = geometryScale.get()
 
     internal fun applyScaleProperties(
         scale: Float,
