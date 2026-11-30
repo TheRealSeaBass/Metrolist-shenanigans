@@ -242,7 +242,7 @@ internal class DesktopQueueTransitions(
             val sampledPlaying = player.isPlaying.value
             progress = maxOf(progress, clock.sample(sampledPosition, player.playbackSpeed.value, sampledPlaying, pendingEof))
             if (sampledPlaying || pendingEof) {
-                val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress)
+                val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress, Settings.shared.crossfadeCurve)
                 player.setTransitionVolume(outgoingGain * 100f)
                 player.setNextVolume(incomingGain * 100f)
             }

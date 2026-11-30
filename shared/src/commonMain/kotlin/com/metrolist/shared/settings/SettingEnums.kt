@@ -139,6 +139,12 @@ enum class YouTubeCanvasMode {
     FULL_VIDEO,
 }
 
+enum class CrossfadeCurve {
+    EQUAL_POWER,
+    S_CURVE,
+    LINEAR,
+}
+
 enum class LoudnessLevel(
     val targetLufs: Float,
 ) {

@@ -873,8 +873,10 @@
     <string name="settings_playback">Playback</string>
     <!-- Translators: Supporting text beneath the player audio option in the settings. -->
     <string name="settings_player_audio_description">Audio, transitions, queue</string>
-    <!-- Translators: Heading for loudness normalization, MetroEQ and crossfade in the Player settings. -->
+    <!-- Translators: Heading for loudness normalization and MetroEQ in the Player settings. -->
     <string name="settings_sound">Sound</string>
+    <!-- Translators: Heading for crossfade and the other song transition options in the Player settings. -->
+    <string name="settings_transitions">Transitions</string>
     <!-- Translators: Supporting text beneath the track transition fade option in the settings. -->
     <string name="track_transition_fade_desc">Fade smoothly between the current and next track</string>
     <!-- Translators: Heading for content in the settings. -->
@@ -3091,6 +3093,20 @@
     <string name="crossfade_gapless">Disable for gapless albums</string>
     <!-- Translators: Supporting text beneath the crossfade gapless option in the settings. -->
     <string name="crossfade_gapless_desc">Don\u0027t crossfade if the album is gapless</string>
+    <!-- Translators: Option label in the crossfade settings for the shape of the volume fade between songs. -->
+    <string name="crossfade_curve">Fade curve</string>
+    <!-- Translators: Fade curve option that keeps the combined loudness of both songs steady. -->
+    <string name="crossfade_curve_equal_power">Equal power</string>
+    <!-- Translators: Fade curve option shaped like the letter S: slow at the start and end, faster in the middle. -->
+    <string name="crossfade_curve_s_curve">S-curve</string>
+    <!-- Translators: Fade curve option that changes the volume at a constant rate. -->
+    <string name="crossfade_curve_linear">Linear</string>
+    <!-- Translators: Supporting text for the Equal power fade curve option. -->
+    <string name="crossfade_curve_equal_power_desc">Keeps the combined volume steady through the fade</string>
+    <!-- Translators: Supporting text for the S-curve fade curve option. -->
+    <string name="crossfade_curve_s_curve_desc">Eases out of one song and into the next</string>
+    <!-- Translators: Supporting text for the Linear fade curve option. -->
+    <string name="crossfade_curve_linear_desc">Changes both volumes at a constant rate</string>
 
     <!-- Romanization Settings -->
     <!-- Translators: Option to show translations included with lyrics. -->

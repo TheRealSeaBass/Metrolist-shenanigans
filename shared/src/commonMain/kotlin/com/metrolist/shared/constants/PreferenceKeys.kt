@@ -18,6 +18,7 @@ val DesktopWindowPositionKey = "desktopWindowPosition"
 val DesktopWindowPlacementKey = "desktopWindowPlacement"
 
 val SponsorBlockEnabledKey = "sponsorBlockEnabled"
+val CrossfadeCurveKey = "crossfadeCurve"
 
 val SleepTimerDefaultMinutesKey = "sleepTimerDefaultMinutes"
 val SleepTimerDefaultFinishCurrentSongKey = "sleepTimerDefaultFinishCurrentSong"
