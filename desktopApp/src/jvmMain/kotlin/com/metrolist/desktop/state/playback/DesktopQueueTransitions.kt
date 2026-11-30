@@ -156,11 +156,20 @@ internal class DesktopQueueTransitions(
     }
 
     fun queueChanged() {
+        if (isCrossfading) keepTargetAfterCurrent()
         if (targetKey != null && (!allowed() || !hasCurrentTarget())) {
             val ended = pendingEof
             cancel()
             if (ended) scope.launch { onUnconsumedEof() }
         }
+    }
+
+    // The incoming song is already audible during a fade, so songs added or moved in front of it go after it.
+    private fun keepTargetAfterCurrent() {
+        val key = targetKey ?: return
+        val state = queue.state.value
+        val index = state.entries.indexOfFirst { it.key == key }
+        if (index > state.currentIndex + 1) queue.move(index, state.currentIndex + 1)
     }
 
     private fun hasCurrentTarget(): Boolean =
