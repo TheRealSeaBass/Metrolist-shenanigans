@@ -23,7 +23,7 @@ git submodule update --init --recursive
 
 `metroproto` supplies the shared protocol definitions; coordinate schema changes in its upstream repository. `opusDecoder` needs its `libopus` submodule for native builds.
 
-Install the Android SDK required by `androidApp/build.gradle.kts`, accept its licenses and set `sdk.dir` in the untracked `local.properties`. `./scripts/deps.sh` can provision Temurin 25 and an Android SDK on Linux and macOS. On Windows, install both manually; the script rejects Windows. With SDK command-line tools available, `buildOpusJni` installs its pinned NDK and CMake when missing.
+Install Android SDK Platform 37.2, as required by the Android modules and Navigation3, accept its licenses and set `sdk.dir` in the untracked `local.properties`. `./scripts/deps.sh` can provision Temurin 25 and the Android SDK on Linux and macOS. On Windows, install both manually; the script rejects Windows. With SDK command-line tools available, `buildOpusJni` installs its pinned NDK and CMake when missing.
 
 ## Build and run
 
@@ -109,7 +109,7 @@ The `taskbar` command refreshes Windows' four 75 px ICO glyphs under `desktopApp
 
 Android's standard and retained-root navigation hosts scope Playlist, Album, Artist, Browse and About Artist ViewModels, and the built-in history playlist's HistoryViewModel, to their entries. Back keeps their stores and saved UI state for Forward. New navigation discards forward history and clears abandoned stores after outgoing content leaves composition. Root and player ViewModels use the activity scope. Forward history saves each route's source tab across recreation. Discarding a detail entry cancels loading and collectors. Playlist and history edits, artist subscriptions and automatic download preparation run in the application scope; their result callbacks stop when the ViewModel clears. Clearing a playlist entry commits its pending drag reorder. Queued downloads belong to the download manager.
 
-The Android build rewrites navigation3-ui's `NavDisplay` so a scene without a recorded z-index animates as z-index 0. In 1.3.0-alpha04, `NavDisplay` drops the z-indices of settled scenes that `AnimatedContent` can still build transitions for, and the lookup crashed with `There is no key AnimatedSceneKey`. Remove `NavDisplayZIndexFallback` from `androidApp/build.gradle.kts` once a navigation3 release fixes this.
+The Android build rewrites navigation3-ui's `NavDisplay` so a scene without a recorded z-index animates as z-index 0. In 1.3.0-alpha05, `NavDisplay` still drops the z-indices of settled scenes that `AnimatedContent` can still build transitions for, and the lookup crashed with `There is no key AnimatedSceneKey`. Remove `NavDisplayZIndexFallback` from `androidApp/build.gradle.kts` once a navigation3 release fixes this.
 
 Desktop uses the same navigator with a separate page host. Neither desktop nor iOS calls `toEntries`. iOS artist, album and browse loaders belong to live back-stack entries, so Back reuses loaded pages; popping an entry cancels its work, and session or content-locale changes replace retained detail state. Desktop reuses a retained album only when its ID and session match; explicit refresh reloads it.
 
@@ -118,6 +118,14 @@ Android requires a second completed Back within two seconds to exit from the sta
 Appearance settings offer Home, Search, Library, Tracks, Favorites, Artists, Albums and Playlists as launch destinations on Android and desktop. Favorites opens the liked-song collection above Library in the navigation stack. Launching a library filter starts with that filter; restoration within a running session keeps the current destination.
 
 Slim bottom navigation hides every tab label, including the selected tab, and uses a 56 dp content height above system insets. Screen readers keep each tab's name and selected state. Wide navigation rails keep their labels.
+
+## Adaptive layout
+
+Layouts follow Material 3 breakpoints: compact below 600 dp, medium from 600 dp, expanded from 840 dp, large from 1200 dp and extra-large from 1600 dp, with compact height below 480 dp. `calculateAdaptiveLayout` in `AdaptiveNavigationScaffold.kt` picks the navigation for Android, desktop and iOS from the window's breakpoints, not its orientation. Compact widths get a bottom bar. Tabletop posture keeps a bar on the flat half. Every other width, including a short landscape phone, gets a rail. Force bottom navigation and slim navigation apply on top of that choice.
+
+Screens read the breakpoint of their own container with `Dp.widthBreakpoint`, so a screen inside a pane or beside a rail lays out for the width it actually has. Avoid raw dp thresholds for layout changes; component fit checks, such as whether a search field has room for its wide variant, may keep their own sizes. `ContentMaxWidth` caps wide content at 1400 dp.
+
+`AdaptivePanes` places two co-planar panes, either a fixed 360 dp pane beside a flexible one or an even split. When a separating vertical hinge crosses the row, as on a book-posture foldable, the panes meet at the hinge. Settings, album and playlist headers, their loading placeholders and Listen Together use it. `hasRoomForTwoPanes` allows two panes from expanded width, and from medium width when the height is compact. `HingeSplitState.splitsPanes` also allows them wherever a separating hinge leaves 280 dp of the container on each side. `prefersHorizontalShelves` gives Home a horizontally scrolling speed dial from medium width or at compact height. The library grid uses its fixed column count only at compact width and adds columns of the same cell size above it.
 
 ## Input and focus
 
@@ -215,6 +223,8 @@ The **Quick-add playlist** setting selects an editable saved playlist for the no
 
 Auto playback requests keep their resolved metadata until the session applies them, even if the metadata cache evicts it. Indexed queue selections cancel pending Auto requests so a late result cannot override them. Queue selection accepts occurrence-specific media IDs. Transport-only controllers can select an existing queue entry but cannot replace the queue or browse. Offline, resuming or selecting a queue entry keeps the whole queue and starts at the next downloaded entry; later transitions skip songs that are not downloaded.
 
+The **Search song playback** setting picks what plays for a song chosen from Android Auto search: the full result queue, only the selected song, or a delayed radio mix. Single-song stamps the coordinator queue session so bootstrap and autoload skip it. Radio starts a mix from the committed playback song once playing. The mode travels in the request gate and applies only when that request installs a queue; rejected or intercepted selections arm nothing, and a newer selection cancels a pending waiter.
+
 The YouTube playlists folder reads saved remote playlists without a network request while offline. If an online listing fails before returning anything, it falls back to stored playlists; a successful empty listing stays empty.
 
 Android voice playlist requests skip unavailable or blocked songs and page until a playable occurrence is found or the cursor ends, keeping duplicates and the unfiltered cursor.
@@ -311,7 +321,7 @@ To unlock Devtools, open Settings, About and tap the logo three times. Devtools 
 
 The shared playback log keeps the latest 500 events in a ring buffer. Recording assigns an ID and timestamp without copying the log. Export reads a snapshot; the visible log refreshes at most four times per second. Clearing keeps event IDs increasing.
 
-Android, desktop and iOS use the shared settings registry. The settings shell owns navigation for registered pages, including platform-rendered ones, which reuse its title and Back action. At 840 dp and wider, category selection and search replace the detail pane, and nested pages show Back inside it. Search and reopening restore a page's registered parent path. Hosts mark external actions explicitly. Only a visible collapsing toolbar attaches its own nested-scroll connection. Custom pages register localized action labels in `SettingsPageRegistration.searchTerms` so search can find them.
+Android, desktop and iOS use the shared settings registry. The settings shell owns navigation for registered pages, including platform-rendered ones, which reuse its title and Back action. At the expanded breakpoint (840 dp) and wider, category selection and search replace the detail pane, and nested pages show Back inside it. Search and reopening restore a page's registered parent path. Hosts mark external actions explicitly. Only a visible collapsing toolbar attaches its own nested-scroll connection. Custom pages register localized action labels in `SettingsPageRegistration.searchTerms` so search can find them.
 
 Search highlights pair `primaryContainer` with `onPrimaryContainer` for row text and icons. Foreground colors animate with the highlight background and retain disabled opacity.
 
