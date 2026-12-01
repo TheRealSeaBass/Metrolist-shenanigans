@@ -1,0 +1,237 @@
+name: Fork nightly
+
+# Builds this fork's main for Android and Linux on GitHub-hosted runners and publishes it as the nightly release
+# that the apps update from.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'fastlane/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-nightly
+  cancel-in-progress: true
+
+jobs:
+  version:
+    name: Resolve nightly version
+    if: github.repository != 'MetrolistGroup/Metrolist'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      value: ${{ steps.version.outputs.value }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Add the commit as build metadata
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^appVersion=//p' gradle.properties)"
+          # Build metadata marks a nightly, which installed nightlies follow on the automatic update channel.
+          echo "value=${version%%+*}+${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+  android:
+    name: Android APK
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        shell: bash
+        # Hosted runners start with about 14 GB free, less than an Android release build with its caches needs.
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: fork-android-release
+          # Release builds read signing credentials at configuration time.
+          persist-configuration-cache: 'false'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: platform-tools
+
+      - name: Prepare Android signing
+        id: signing
+        uses: ./.github/actions/prepare-android-signing
+        env:
+          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Require Android signing
+        if: steps.signing.outputs.signing_available != 'true'
+        shell: bash
+        run: |
+          echo "::error::Add KEYSTORE_PATH (the keystore file as base64), KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD as repository secrets so the APK can be signed."
+          exit 1
+
+      - name: Build release APK
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_appVersion: ${{ needs.version.outputs.value }}
+          KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
+          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
+        run: |
+          set -euo pipefail
+          ./gradlew :androidApp:assembleRelease --no-daemon --no-configuration-cache --max-workers="$(nproc)" \
+            -x :androidApp:lintVitalRelease \
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
+      - name: Collect APK
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.version.outputs.value }}
+        run: python3 scripts/collect_android_apks.py androidApp/build/outputs/apk/release dist "$APP_VERSION" release
+
+      - name: Verify APK signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          apksigners=("$ANDROID_HOME"/build-tools/*/apksigner)
+          test -x "${apksigners[-1]}" || { echo "apksigner was not found" >&2; exit 1; }
+          "${apksigners[-1]}" verify --print-certs dist/Metrolist.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fork-nightly-android
+          path: dist/Metrolist.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Linux AppImage
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        shell: bash
+        # Hosted runners start with about 14 GB free, less than an Android release build with its caches needs.
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: fork-desktop-linux-x64
+          persist-configuration-cache: 'false'
+
+      - name: Generate installer icons
+        uses: ./.github/actions/generate-icons
+
+      - name: Build Linux AppImage
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_appVersion: ${{ needs.version.outputs.value }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
+          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
+        run: |
+          set -euo pipefail
+          ./scripts/build_appimage.sh -Pmetrolist.verifyPackaging=false
+          test -x dist/Metrolist.AppImage || { echo "Linux AppImage was not produced" >&2; exit 1; }
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fork-nightly-linux-x64
+          path: dist/Metrolist.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish nightly
+    needs: [version, android, linux]
+    # The desktop build still ships when the APK could not be signed.
+    if: always() && needs.version.result == 'success' && (needs.android.result == 'success' || needs.linux.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK
+        if: needs.android.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: fork-nightly-android
+          path: artifacts/android
+
+      - name: Download AppImage
+        if: needs.linux.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: fork-nightly-linux-x64
+          path: artifacts/linux
+
+      - name: Prepare nightly assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir nightly-assets
+          # Fixed names are the ones the installed apps look for in the nightly release.
+          if [[ -s artifacts/android/Metrolist.apk ]]; then
+            cp artifacts/android/Metrolist.apk nightly-assets/Metrolist.apk
+          fi
+          if [[ -s artifacts/linux/Metrolist.AppImage ]]; then
+            cp artifacts/linux/Metrolist.AppImage nightly-assets/Metrolist-Desktop-linux-x64.AppImage
+          fi
+          ls -la nightly-assets
+
+      - name: Publish nightly prerelease
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.version.outputs.value }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          printf 'Version %s, built from [%s](https://github.com/%s/commit/%s): Metrolist with this fork'"'"'s changes.\n' \
+            "$APP_VERSION" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+          # Partial uploads stay in a draft until every new asset is in place.
+          if gh release view nightly --json assets --jq '.assets[].name' > "$RUNNER_TEMP/old-assets.txt"; then
+            gh release edit nightly --draft --prerelease --latest=false
+            for asset in nightly-assets/*; do
+              name="$(basename "$asset")"
+              if grep -qxF "$name" "$RUNNER_TEMP/old-assets.txt"; then gh release delete-asset nightly "$name" --yes; fi
+            done
+          else
+            gh release create nightly --target "$GITHUB_SHA" --title "Metrolist Nightly (fork)" --draft --prerelease --latest=false
+          fi
+          gh release upload nightly nightly-assets/* --clobber
+          # Apps compare the built commit through target_commitish, which GitHub keeps apart from the tag.
+          gh release edit nightly --target "$GITHUB_SHA" --title "Metrolist Nightly (fork)" \
+            --notes-file "$RUNNER_TEMP/notes.md" --draft=false --prerelease --latest=false
