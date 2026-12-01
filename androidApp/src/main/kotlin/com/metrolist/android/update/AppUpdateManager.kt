@@ -711,6 +711,7 @@ object AppUpdateManager {
 }
 
 private const val CHECK_INTERVAL_MILLIS = 60 * 60 * 1_000L
+
 // Naming the repository drops releases cached from another one, so a build never offers another repository's update.
 private const val CACHE_SOURCE = "github-releases-$UPDATE_REPOSITORY-v1"
 private val PREFERRED_APK_NAMES =
