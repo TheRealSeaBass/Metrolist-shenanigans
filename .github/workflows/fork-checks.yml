@@ -92,7 +92,7 @@ jobs:
           set -euo pipefail
           ./gradlew :androidApp:assembleDebug :androidApp:lintDebug :androidApp:testDebugUnitTest \
             :shared:testAndroidHostTest :androidApp:ktlintCheck \
-            --no-daemon --max-workers="$(nproc)" -Pmetrolist.sourceRevision= \
+            --continue --no-daemon --max-workers="$(nproc)" -Pmetrolist.sourceRevision= \
             "-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
 
       - name: Upload lint report
@@ -133,7 +133,7 @@ jobs:
           set -euo pipefail
           ./gradlew :desktopApp:compileKotlinJvm :desktopApp:jvmTest :desktopApp:ktlintCheck :shared:desktopTest \
             :shared:verifyDesktopJarIntegrity :shared:ktlintCheck :listenTogetherProto:ktlintCheck \
-            --no-daemon --max-workers="$(nproc)" -Pmetrolist.sourceRevision= \
+            --continue --no-daemon --max-workers="$(nproc)" -Pmetrolist.sourceRevision= \
             "-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
 
       - name: Upload test reports
