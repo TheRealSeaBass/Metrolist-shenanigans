@@ -59,7 +59,7 @@ import com.metrolist.shared.equalizer.AudioSpectrumMeter
 import com.metrolist.shared.equalizer.EqualizerProfiles
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
-import com.metrolist.shared.playback.AutomixTail
+import com.metrolist.shared.playback.AutomixSection
 import com.metrolist.shared.playback.MusicQueue
 import com.metrolist.shared.playback.MusicQueueSnapshot
 import com.metrolist.shared.playback.PlaybackFailure
@@ -648,7 +648,11 @@ class ExoPlaybackPlayer(
     private var nextExpectedCurrentInstanceId = 0L
     private var nextExpectedCurrentVideoId: String? = null
     private var nextStarted = false
+    private var nextCommitted = false
     private var nextHeldAtStart = false
+    private var currentTempo = 1f
+    private var currentTempoInstance = 0L
+    private var nextTempo = 1f
     private var nextFailed = false
     private var nextPlaybackReporter: YouTubePlaybackReporter? = null
     private var nextPlayerListener: Player.Listener? = null
@@ -987,7 +991,7 @@ class ExoPlaybackPlayer(
             snapshotFlow {
                 Triple(
                     EqualizerProfiles.configuration,
-                    Settings.shared.skipSilence to Settings.shared.crossfadeEnabled,
+                    Settings.shared.skipSilence to Settings.shared.crossfadeOrAutomix,
                     Settings.shared.audioNormalization to Settings.shared.loudnessLevel,
                 )
             }.combine(AudioSpectrumMeter.hasConsumers) { _, _ -> Unit }
@@ -1270,14 +1274,11 @@ class ExoPlaybackPlayer(
     ) {
         val normalizedSpeed = normalizePlaybackTempo(speed) ?: return
         val normalizedPitch = normalizePlaybackTempo(pitch) ?: return
-        val parameters: PlaybackParameters
         synchronized(tempoPitchLock) {
             if (_playbackSpeed.value == normalizedSpeed && _playbackPitch.value == normalizedPitch) return
             _playbackSpeed.value = normalizedSpeed
             _playbackPitch.value = normalizedPitch
-            parameters = PlaybackParameters(normalizedSpeed, normalizedPitch)
-            setPlaybackParameters(exo, parameters)
-            nextPlayer?.let { setPlaybackParameters(it, parameters) }
+            applyTempoPitchLocked()
         }
     }
 
@@ -1286,10 +1287,55 @@ class ExoPlaybackPlayer(
         synchronized(tempoPitchLock) {
             if (_playbackSpeed.value == normalizedSpeed) return
             _playbackSpeed.value = normalizedSpeed
-            val parameters = PlaybackParameters(normalizedSpeed, _playbackPitch.value)
-            setPlaybackParameters(exo, parameters)
-            nextPlayer?.let { setPlaybackParameters(it, parameters) }
+            applyTempoPitchLocked()
         }
+    }
+
+    private fun applyTempoPitchLocked() {
+        val parameters = PlaybackParameters(_playbackSpeed.value, _playbackPitch.value)
+        setPlaybackParameters(exo, parameters.withAutomixTempo(currentAutomixTempo()))
+        nextPlayer?.let { setPlaybackParameters(it, parameters.withAutomixTempo(nextTempo)) }
+    }
+
+    private fun currentAutomixTempo(): Float = if (currentTempoInstance == currentInstance) currentTempo else 1f
+
+    private fun PlaybackParameters.withAutomixTempo(tempo: Float): PlaybackParameters =
+        if (tempo == 1f) this else PlaybackParameters(speed * tempo, pitch)
+
+    override fun setNextTempo(tempo: Float) {
+        synchronized(tempoPitchLock) {
+            if (nextTempo == tempo) return
+            nextTempo = tempo
+            nextPlayer?.let { setPlaybackParameters(it, currentTempoPitch().withAutomixTempo(tempo)) }
+        }
+    }
+
+    override fun setCurrentTempo(tempo: Float) {
+        synchronized(tempoPitchLock) {
+            if (currentTempoInstance == currentInstance && currentTempo == tempo) return
+            currentTempo = tempo
+            currentTempoInstance = currentInstance
+            setPlaybackParameters(exo, currentTempoPitch().withAutomixTempo(tempo))
+        }
+    }
+
+    override fun setNextAutomixStart(
+        token: AndroidPlaybackPlayer.PlaybackPreloadToken,
+        positionMs: Long,
+        tempo: Float,
+    ): Boolean {
+        val candidate = nextPlayer ?: return false
+        if (token != nextToken || nextStarted || nextPlaylistIndex != C.INDEX_UNSET || !isPreloadedPlaybackActive(token)) return false
+        setNextTempo(tempo)
+        if (candidate.currentPosition != positionMs) {
+            recordSeek(candidate, positionMs, PlaybackSeekSource("replacement", mapOf("reason" to "automix_entry")))
+            candidate.seekTo(positionMs)
+        }
+        return true
+    }
+
+    override fun setNextCommitted(committed: Boolean) {
+        nextCommitted = committed && nextToken != null
     }
 
     override fun setPlaybackPitch(pitch: Float) {
@@ -1297,9 +1343,7 @@ class ExoPlaybackPlayer(
         synchronized(tempoPitchLock) {
             if (_playbackPitch.value == normalizedPitch) return
             _playbackPitch.value = normalizedPitch
-            val parameters = PlaybackParameters(_playbackSpeed.value, normalizedPitch)
-            setPlaybackParameters(exo, parameters)
-            nextPlayer?.let { setPlaybackParameters(it, parameters) }
+            applyTempoPitchLocked()
         }
     }
 
@@ -1800,8 +1844,11 @@ class ExoPlaybackPlayer(
             if (startPaused && positionMs == 0L && !resource.hasVideo && !resource.isLive &&
                 currentResource?.hasVideo == false && currentResource?.isLive == false &&
                 (
-                    !Settings.shared.crossfadeEnabled ||
-                        (Settings.shared.crossfadeGapless && songsShareAlbum(queue.currentSong(), queue.peekNext()))
+                    !Settings.shared.crossfadeOrAutomix ||
+                        (
+                            (Settings.shared.crossfadeAutomix || Settings.shared.crossfadeGapless) &&
+                                songsShareAlbum(queue.currentSong(), queue.peekNext())
+                        )
                 )
             ) {
                 return@withContext try {
@@ -1850,7 +1897,6 @@ class ExoPlaybackPlayer(
                     audioSessionId = Util.generateAudioSessionId(context),
                 )
             normalizationProcessors[candidate]?.resource = resource
-            if (Settings.shared.crossfadeAutomix && positionMs == 0L) silenceSupport[candidate]?.automix?.trimNextStreamStart()
             var candidateAudioSource: SeekableMediaSource? = null
             var candidateVideoSource: SeekableMediaSource? = null
             val generation = ++nextGeneration
@@ -2114,7 +2160,7 @@ class ExoPlaybackPlayer(
                     skipSilence = Settings.shared.skipSilence,
                     speed = parameters.speed,
                     pitch = parameters.pitch,
-                    crossfade = Settings.shared.crossfadeEnabled,
+                    crossfade = Settings.shared.crossfadeOrAutomix,
                     meterActive = AudioSpectrumMeter.hasConsumers.value,
                     audioResourceAvailable = resource != null,
                     outputFailed = offloadFailed,
@@ -2137,12 +2183,12 @@ class ExoPlaybackPlayer(
 
     override fun automixBodyDb(): Float? = silenceSupport[exo]?.automix?.bodyDb()
 
-    override fun scanAutomixTail(
+    override fun analyzeAutomixSection(
         resource: PlaybackResource,
         fromMs: Long,
-        bodyDb: Float?,
+        lengthMs: Long,
         isActive: () -> Boolean,
-    ): AutomixTail? = AutomixTailScanner.scan(context, resource, fromMs, bodyDb, isActive)
+    ): AutomixSection? = AutomixSectionScanner.scan(context, resource, fromMs, lengthMs, isActive)
 
     override fun setCrossfadeVolumes(
         outgoingLevel: Float,
@@ -2261,7 +2307,7 @@ class ExoPlaybackPlayer(
     }
 
     private fun cancelNextIfQueueTargetChanged() {
-        if (nextStarted) keepStartedNextAfterCurrent()
+        if (nextStarted || nextCommitted) keepStartedNextAfterCurrent()
         if (isPreloadedQueueTargetChanged(nextToken, queue.peekNext()?.id) ||
             (
                 nextPlaylistIndex != C.INDEX_UNSET &&
@@ -2275,7 +2321,7 @@ class ExoPlaybackPlayer(
         }
     }
 
-    // A started crossfade is already playing the next song, so songs added or moved in front of it go after it.
+    // A started or committed transition is already playing the next song, so songs added or moved in front of it go after it.
     private fun keepStartedNextAfterCurrent() {
         val songId = nextToken?.queueSongId ?: return
         val state = queue.state.value
@@ -2335,6 +2381,8 @@ class ExoPlaybackPlayer(
         nextExpectedCurrentInstanceId = 0L
         nextExpectedCurrentVideoId = null
         nextStarted = false
+        nextCommitted = false
+        nextTempo = 1f
         nextHeldAtStart = false
         nextFailed = false
         nextPlaybackReporter = null
@@ -2461,12 +2509,18 @@ class ExoPlaybackPlayer(
         nextExpectedCurrentInstanceId = 0L
         nextExpectedCurrentVideoId = null
         nextStarted = false
+        nextCommitted = false
         nextHeldAtStart = false
         nextFailed = false
         nextPlaybackReporter = null
         currentResource = resource
         _currentPlaybackResource.value = resource
         currentInstance = token.playerInstanceId
+        synchronized(tempoPitchLock) {
+            currentTempo = if (usesPlaylist) 1f else nextTempo
+            currentTempoInstance = currentInstance
+            nextTempo = 1f
+        }
         playbackReporter = incomingReporter
         eofInstance = currentInstance
         lastEofInstance = 0L

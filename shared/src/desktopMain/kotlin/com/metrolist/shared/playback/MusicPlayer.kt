@@ -18,6 +18,7 @@ import com.metrolist.shared.playback.ffmpeg.AudioRenderer
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.ffmpeg.Frame
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
+import com.metrolist.shared.playback.ffmpeg.MixerFade
 import com.metrolist.shared.playback.ffmpeg.SabrInputStream
 import com.metrolist.shared.playback.ffmpeg.directMediaHttpClient
 import com.metrolist.shared.playback.ffmpeg.isAudioOutputUnavailable
@@ -125,6 +126,8 @@ class MusicPlayer(
 
     private var audioPlayer: AudioPlayer
     private var nextPlayer: AudioPlayer? = null
+    private var currentTrackTempo = 1f
+    private var nextTempo = 1f
     private var primaryVideoId: String? = null
     private var nextVideoId: String? = null
     private var nextPlaybackResource: PlaybackResource? = null
@@ -1040,6 +1043,23 @@ class MusicPlayer(
         }
     }
 
+    /** AutoMix tempo factor of the current track, on top of the chosen playback speed. */
+    val currentTempo: Float get() = synchronized(playerLock) { currentTrackTempo }
+
+    fun setCurrentTempo(tempo: Float) {
+        synchronized(playerLock) {
+            currentTrackTempo = tempo
+            audioPlayer.setAutomixTempo(tempo)
+        }
+    }
+
+    fun setNextTempo(tempo: Float) {
+        synchronized(playerLock) {
+            nextTempo = tempo
+            nextPlayer?.setAutomixTempo(tempo)
+        }
+    }
+
     fun setQueue(
         songs: List<SongItem>,
         startIndex: Int = 0,
@@ -1191,6 +1211,8 @@ class MusicPlayer(
         expectedCurrentPlaybackInstanceId: Long = currentPlaybackInstanceId,
         expectedCurrentVideoId: String? = primaryVideoId,
         startPaused: Boolean = false,
+        startPositionMs: Long = 0L,
+        tempo: Float = 1f,
         shouldCommit: () -> Boolean = { true },
     ): PlaybackPreloadToken? {
         val preloadPlayer =
@@ -1215,6 +1237,8 @@ class MusicPlayer(
                 previousPlaybackInstanceId = nextPlaybackInstanceId
 
                 preloadPlayer.setAudioOutputEnabled(audioOutputEnabled)
+                nextTempo = tempo
+                preloadPlayer.setAutomixTempo(tempo)
                 nextPlayer = preloadPlayer
                 nextVideoId = resource.videoId
                 nextPlaybackResource = resource
@@ -1237,6 +1261,10 @@ class MusicPlayer(
         return try {
             val prepared = preloadPlayer.prepareResource(resource, startPaused = true)
             if (!prepared) {
+                discardPreparedNext(preloadPlayer, generation)
+                return null
+            }
+            if (startPositionMs > 0L && !preloadPlayer.positionBeforeStart(startPositionMs)) {
                 discardPreparedNext(preloadPlayer, generation)
                 return null
             }
@@ -1309,22 +1337,51 @@ class MusicPlayer(
         }
     }
 
-    fun scanAutomixTail(isActive: () -> Boolean): AutomixTail? {
-        val durationMs = duration.value.takeIf { it > 0L } ?: return null
-        val resource = _currentPlaybackResource.value?.takeIf { it.isDirectFile && !it.isLive } ?: return null
+    /** Reads the end of the current track, where AutoMix mixes out of it. */
+    fun analyzeAutomixTail(isActive: () -> Boolean): AutomixSection? {
+        val durationMs = duration.value
+        val current = _currentPlaybackResource.value ?: return null
+        if (durationMs <= 0L) return null
         val fromMs = (durationMs - AUTOMIX_TAIL_SCAN_MS).coerceAtLeast(0L)
+        return analyzeAutomixSection(current, fromMs, durationMs - fromMs, isActive)
+    }
+
+    /** Reads the start of [next], where AutoMix mixes into it. */
+    fun analyzeAutomixHead(
+        next: PlaybackResource,
+        isActive: () -> Boolean,
+    ): AutomixSection? = analyzeAutomixSection(next, 0L, AUTOMIX_HEAD_SCAN_MS, isActive)
+
+    private fun analyzeAutomixSection(
+        resource: PlaybackResource,
+        fromMs: Long,
+        lengthMs: Long,
+        isActive: () -> Boolean,
+    ): AutomixSection? {
+        if (!resource.isDirectFile || resource.isLive) return null
         val decoder = runCatching { resource.tailDecoder() }.getOrNull() ?: return null
         return try {
             if (fromMs > 0L) decoder.seekTo(fromMs, managePlaybackPosition = false)
-            val meter = AutomixTailMeter(decoder.sampleRate, decoder.audioChannels, fromMs)
-            while (isActive()) meter.addPcm16(decoder.readPCMFrame() ?: break)
-            if (isActive()) meter.tail(synchronized(playerLock) { audioPlayer }.automixBodyDb()) else null
+            // Seeks land on the frame holding the target, so time the analysis from where that frame starts.
+            val startMs = if (fromMs > 0L) decoder.exactPositionMs else 0.0
+            val analyzer = AutomixSectionAnalyzer(decoder.sampleRate, decoder.audioChannels, startMs)
+            val bytesPerMs = decoder.sampleRate * decoder.audioChannels * 2.0 / 1_000.0
+            var remaining = ((fromMs + lengthMs - startMs) * bytesPerMs).toLong()
+            while (remaining > 0L && isActive()) {
+                val pcm = decoder.readPCMFrame() ?: break
+                val length = minOf(pcm.size.toLong(), remaining).toInt()
+                analyzer.addPcm16(pcm, 0, length)
+                remaining -= length
+            }
+            if (isActive()) analyzer.finish() else null
         } catch (_: Exception) {
             null
         } finally {
             decoder.close()
         }
     }
+
+    fun automixBodyDb(): Float? = synchronized(playerLock) { audioPlayer }.automixBodyDb()
 
     private fun PlaybackResource.tailDecoder(): AudioDecoder? {
         if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
@@ -1336,13 +1393,6 @@ class MusicPlayer(
             maximumDirectInputSize(),
         )
     }
-
-    fun trimNextLeadingSilence(token: PlaybackPreloadToken): Boolean =
-        synchronized(playerLock) {
-            if (!isPreloadedNextActive(token)) return false
-            nextPlayer?.trimLeadingSilence()
-            true
-        }
 
     fun isPreloadedNextActive(token: PlaybackPreloadToken): Boolean =
         synchronized(playerLock) {
@@ -1358,6 +1408,41 @@ class MusicPlayer(
             if (audioPlayer.wantsPlayback) nextPlayer?.resume()
             true
         }
+
+    /**
+     * Starts the prepared next track so that its position [incomingStartMs] plays at the exact output frame where the
+     * current track reaches [atMs], and fades the two over [lengthMs] of the current track on the shared output.
+     */
+    fun scheduleAutomixStart(
+        token: PlaybackPreloadToken,
+        atMs: Long,
+        incomingStartMs: Long,
+        lengthMs: Long,
+    ): Boolean =
+        synchronized(playerLock) {
+            if (!isPreloadedNextActive(token) || nextPlayerFailed) return false
+            val next = nextPlayer ?: return false
+            val startFrame = audioPlayer.outputMixerFrameAt(atMs) ?: return false
+            val endFrame = audioPlayer.outputMixerFrameAt(atMs + lengthMs) ?: return false
+            val leadFrames = next.outputLineFrameAt(incomingStartMs)?.coerceAtLeast(0L) ?: 0L
+            next.holdOutputUntil(startFrame - leadFrames)
+            audioPlayer.setOutputFade(MixerFade(startFrame, endFrame - startFrame, fadeIn = false))
+            next.setOutputFade(MixerFade(startFrame, endFrame - startFrame, fadeIn = true))
+            nextTransitionGain = 1f
+            applyPlaybackGains()
+            nextStartsPaused = false
+            if (audioPlayer.wantsPlayback) next.resume()
+            true
+        }
+
+    fun clearAutomixOutput() {
+        synchronized(playerLock) {
+            audioPlayer.setOutputFade(null)
+            audioPlayer.holdOutputUntil(null)
+            nextPlayer?.setOutputFade(null)
+            nextPlayer?.holdOutputUntil(null)
+        }
+    }
 
     fun swapToNext(
         token: PlaybackPreloadToken,
@@ -1388,6 +1473,8 @@ class MusicPlayer(
 
             next.setAudioOutputEnabled(audioOutputEnabled)
             audioPlayer = next
+            currentTrackTempo = nextTempo
+            nextTempo = 1f
             playbackReporter = promotedReporter
             resumePromotedPlayer = startPlaying ?: nextStartsPaused
             if (startPlaying == false) next.pause()
@@ -1453,6 +1540,7 @@ class MusicPlayer(
                 cancelledPlaybackInstanceId = nextPlaybackInstanceId
                 nextGeneration++
                 nextPlayer = null
+                nextTempo = 1f
                 nextVideoId = null
                 nextPlaybackResource = null
                 nextPlaybackReporter = null
@@ -1832,6 +1920,7 @@ class MusicPlayer(
                 stoppedPlayback = currentPlaybackInstanceId.takeIf { it > 0L }?.let { it to audioPlayer.getCurrentPosition() }
                 previousPlayer = audioPlayer
                 pendingPlaybackIntent = !startPaused
+                currentTrackTempo = 1f
                 audioPlayer =
                     createAudioPlayer().also {
                         it.videoEnabled = videoEnabled

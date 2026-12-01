@@ -4,7 +4,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import com.metrolist.shared.deviceconnect.DcLocalPlaybackState
 import com.metrolist.shared.model.SongItem
-import com.metrolist.shared.playback.AutomixTail
+import com.metrolist.shared.playback.AutomixSection
 import com.metrolist.shared.playback.MusicQueueSnapshot
 import com.metrolist.shared.playback.MusicQueueState
 import com.metrolist.shared.playback.PlaybackFailure
@@ -281,12 +281,29 @@ interface AndroidPlaybackPlayer {
 
     fun automixBodyDb(): Float? = null
 
-    fun scanAutomixTail(
+    /** Decodes [lengthMs] of [resource] from [fromMs] for AutoMix, away from the players. Blocks while it reads. */
+    fun analyzeAutomixSection(
         resource: PlaybackResource,
         fromMs: Long,
-        bodyDb: Float?,
+        lengthMs: Long,
         isActive: () -> Boolean,
-    ): AutomixTail? = null
+    ): AutomixSection? = null
+
+    /** Moves the prepared next song, before it starts, to [positionMs] and gives it AutoMix's [tempo]. */
+    fun setNextAutomixStart(
+        token: PlaybackPreloadToken,
+        positionMs: Long,
+        tempo: Float,
+    ): Boolean = false
+
+    /** AutoMix tempo factor of the next song, on top of the chosen playback speed. */
+    fun setNextTempo(tempo: Float) = Unit
+
+    /** AutoMix tempo factor of the current song, on top of the chosen playback speed. */
+    fun setCurrentTempo(tempo: Float) = Unit
+
+    /** While AutoMix is committed to the prepared next song, queue edits keep it next. */
+    fun setNextCommitted(committed: Boolean) = Unit
 
     fun invalidateActiveStreamForNetworkChange()
 

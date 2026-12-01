@@ -7,8 +7,8 @@ import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
-import com.metrolist.shared.playback.AutomixTail
-import com.metrolist.shared.playback.AutomixTailMeter
+import com.metrolist.shared.playback.AutomixSection
+import com.metrolist.shared.playback.AutomixSectionAnalyzer
 import com.metrolist.shared.playback.SeekableMediaSource
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
 import com.metrolist.shared.youtube.playback.PlaybackResource
@@ -17,14 +17,15 @@ import java.nio.ByteOrder
 
 private const val CODEC_TIMEOUT_US = 10_000L
 
-internal object AutomixTailScanner {
+/** Decodes part of a song on its own, off the player, for AutoMix to analyze before it plays. */
+internal object AutomixSectionScanner {
     fun scan(
         context: Context,
         resource: PlaybackResource,
         fromMs: Long,
-        bodyDb: Float?,
+        lengthMs: Long,
         isActive: () -> Boolean,
-    ): AutomixTail? {
+    ): AutomixSection? {
         if (!resource.isDirectFile || resource.isLive) return null
         val url = resource.url
         val extractor = MediaExtractor()
@@ -60,7 +61,7 @@ internal object AutomixTailScanner {
             codec = decoder
             decoder.configure(format, null, null, 0)
             decoder.start()
-            decoder.decodeTail(extractor, isActive)?.tail(bodyDb)
+            decoder.decodeSection(extractor, (fromMs + lengthMs) * 1_000L, isActive)
         } catch (_: Exception) {
             null
         } finally {
@@ -71,12 +72,13 @@ internal object AutomixTailScanner {
         }
     }
 
-    private fun MediaCodec.decodeTail(
+    private fun MediaCodec.decodeSection(
         extractor: MediaExtractor,
+        endUs: Long,
         isActive: () -> Boolean,
-    ): AutomixTailMeter? {
+    ): AutomixSection? {
         val info = MediaCodec.BufferInfo()
-        var meter: AutomixTailMeter? = null
+        var analyzer: AutomixSectionAnalyzer? = null
         var floatOutput = false
         var inputEnded = false
         while (isActive()) {
@@ -84,7 +86,7 @@ internal object AutomixTailScanner {
                 val inputIndex = dequeueInputBuffer(CODEC_TIMEOUT_US)
                 if (inputIndex >= 0) {
                     val size = extractor.readSampleData(checkNotNull(getInputBuffer(inputIndex)), 0)
-                    if (size < 0) {
+                    if (size < 0 || extractor.sampleTime >= endUs) {
                         queueInputBuffer(inputIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputEnded = true
                     } else {
@@ -97,7 +99,7 @@ internal object AutomixTailScanner {
             if (outputIndex < 0) continue
             val output = getOutputBuffer(outputIndex)
             if (output != null && info.size > 0) {
-                if (meter == null) {
+                if (analyzer == null) {
                     val format = outputFormat
                     val encoding =
                         if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
@@ -107,34 +109,35 @@ internal object AutomixTailScanner {
                         }
                     if (encoding != AudioFormat.ENCODING_PCM_16BIT && encoding != AudioFormat.ENCODING_PCM_FLOAT) return null
                     floatOutput = encoding == AudioFormat.ENCODING_PCM_FLOAT
-                    meter =
-                        AutomixTailMeter(
+                    // Seeks land on the sync sample before the target, so time the analysis from the first decoded frame.
+                    analyzer =
+                        AutomixSectionAnalyzer(
                             format.getInteger(MediaFormat.KEY_SAMPLE_RATE),
                             format.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
-                            info.presentationTimeUs / 1_000L,
+                            info.presentationTimeUs / 1_000.0,
                         )
                 }
                 output.position(info.offset)
                 output.limit(info.offset + info.size)
-                meter.addPcm(output, floatOutput)
+                analyzer.addPcm(output, floatOutput)
             }
             releaseOutputBuffer(outputIndex, false)
-            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return meter
+            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return analyzer?.finish()
         }
         return null
     }
 
-    private fun AutomixTailMeter.addPcm(
+    private fun AutomixSectionAnalyzer.addPcm(
         buffer: ByteBuffer,
         floatOutput: Boolean,
     ) {
         val pcm = buffer.order(ByteOrder.nativeOrder())
         if (floatOutput) {
             val samples = pcm.asFloatBuffer()
-            while (samples.hasRemaining()) addPcm16((samples.get() * 32_768f).toInt())
+            while (samples.hasRemaining()) addSample((samples.get() * 32_768f).toInt().coerceIn(-32_768, 32_767))
         } else {
             val samples = pcm.asShortBuffer()
-            while (samples.hasRemaining()) addPcm16(samples.get().toInt())
+            while (samples.hasRemaining()) addSample(samples.get().toInt())
         }
     }
 }

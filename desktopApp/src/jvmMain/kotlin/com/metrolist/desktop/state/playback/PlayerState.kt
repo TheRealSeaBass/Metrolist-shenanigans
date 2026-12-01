@@ -64,6 +64,7 @@ import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.model.isVideoSong
 import com.metrolist.shared.model.moveSelection
 import com.metrolist.shared.model.previewThumbnailUrl
+import com.metrolist.shared.playback.AUTOMIX_ANALYZE_BEFORE_END_MS
 import com.metrolist.shared.playback.DESKTOP_PRELOAD_MIN_POSITION_MS
 import com.metrolist.shared.playback.MusicPlayer
 import com.metrolist.shared.playback.MusicQueue
@@ -2142,13 +2143,14 @@ object PlayerState {
                 player.playbackSpeed,
                 snapshotFlow {
                     Triple(
-                        crossfadeEnabled to crossfadeDuration,
+                        Triple(crossfadeEnabled, crossfadeDuration, Settings.shared.crossfadeAutomix),
                         Settings.shared.crossfadeGapless to repeatMode,
                         Triple(sleepTimerStopAfterCurrentSong, sleepTimerFadeOut, deviceConnect.isActive),
                     )
                 },
             ) { pos, dur, _, _, _ -> pos to dur }
                 .collectLatest { (pos, dur) ->
+                    transitions.trackListening(pos, player.isPlaying.value)
                     transitions.queueChanged()
                     if (dur <= 0L || transitions.isCrossfading || deviceConnect.isActive ||
                         sleepTimerStopAfterCurrentSong
@@ -2166,10 +2168,18 @@ object PlayerState {
                         player.setTransitionSampling(player.currentPlaybackInstanceId, null)
                         return@collectLatest
                     }
+                    val automix = Settings.shared.crossfadeAutomix
                     val gapless =
-                        Settings.shared.crossfadeGapless && songsShareAlbum(currentTrack, next)
+                        if (automix) {
+                            songsShareAlbum(currentTrack, next)
+                        } else {
+                            Settings.shared.crossfadeGapless &&
+                                songsShareAlbum(currentTrack, next)
+                        }
                     val threshold =
-                        if (crossfadeEnabled) {
+                        if (automix) {
+                            if (gapless) 0L else AUTOMIX_ANALYZE_BEFORE_END_MS
+                        } else if (crossfadeEnabled) {
                             playbackCrossfadeDurationMs(
                                 enabled = true,
                                 preserveSameAlbumGapless = Settings.shared.crossfadeGapless,
@@ -2181,11 +2191,13 @@ object PlayerState {
                         } else {
                             0L
                         }
-                    player.setTransitionSampling(player.currentPlaybackInstanceId, threshold, threshold + TRANSITION_PREPARATION_LEAD_MS)
-                    if (remaining in 1L..(threshold + TRANSITION_PREPARATION_LEAD_MS) &&
+                    // AutoMix opens the next song itself, shortly before the mix it planned.
+                    val preparationLeadMs = if (automix && !gapless) 0L else TRANSITION_PREPARATION_LEAD_MS
+                    player.setTransitionSampling(player.currentPlaybackInstanceId, threshold, threshold + preparationLeadMs)
+                    if (remaining in 1L..(threshold + preparationLeadMs) &&
                         pos > DESKTOP_PRELOAD_MIN_POSITION_MS && repeatMode != RepeatMode.ONE
                     ) {
-                        transitions.nearEnd(next, gapless, threshold)
+                        transitions.nearEnd(next, gapless, threshold, automix)
                     }
                 }
         }

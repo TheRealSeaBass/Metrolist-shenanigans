@@ -231,12 +231,11 @@ internal fun shouldStartAndroidCrossfade(
     repeatMode: Int,
     isGapless: Boolean,
     stopAfterCurrentSong: Boolean,
-    automixReady: Boolean = false,
 ): Boolean {
     if (!isPlaying || !crossfadeEnabled || isCrossfading || isGapless || stopAfterCurrentSong || durationMs <= 0L) return false
     if (repeatMode == Player.REPEAT_MODE_ONE || playbackPositionMs <= 500L) return false
     val remainingMs = durationMs - playbackPositionMs
-    return remainingMs > 0L && (automixReady || remainingMs <= crossfadeDurationMs)
+    return remainingMs in 1L..crossfadeDurationMs
 }
 
 internal class CrossfadeCompletionGuard {

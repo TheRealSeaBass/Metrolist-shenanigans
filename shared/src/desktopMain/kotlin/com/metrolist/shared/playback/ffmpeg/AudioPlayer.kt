@@ -122,6 +122,7 @@ class AudioPlayer(
     private var audioOutputEnabled = true
     private var currentPlaybackPitch = 1f
     private var currentPlaybackSpeed = 1f
+    private var currentAutomixTempo = 1f
     private val playbackFailed = AtomicBoolean(false)
     private val closeStarted = AtomicBoolean(false)
 
@@ -171,7 +172,6 @@ class AudioPlayer(
     ): Boolean {
         close()
         closeStarted.set(false)
-        trimLeadingSilenceOnStart = false
         frameQueue = LinkedBlockingQueue(15)
         synchronized(ptsLock) {
             anchorAudioPtsMs = null
@@ -230,16 +230,34 @@ class AudioPlayer(
         }
     }
 
-    @Volatile
-    private var trimLeadingSilenceOnStart = false
-
     fun automixBodyDb(): Float? = renderer?.automixBodyDb()
 
-    fun trimLeadingSilence() {
-        synchronized(preparationLock) {
-            trimLeadingSilenceOnStart = true
-            renderer?.trimLeadingSilence()
+    internal fun outputMixerFrameAt(mediaMs: Long): Long? = renderer?.outputMixerFrameAt(mediaMs)
+
+    internal fun outputLineFrameAt(mediaMs: Long): Long? = renderer?.outputLineFrameAt(mediaMs)
+
+    /** Moves a prepared track that has not started yet to [positionMs], so it starts playing from there. */
+    internal fun positionBeforeStart(positionMs: Long): Boolean {
+        val currentDecoder = decoder ?: return false
+        if (isRunning || decodeThread?.isAlive == true || renderThread?.isAlive == true) return false
+        return try {
+            frameQueue.clear()
+            currentDecoder.seekTo(positionMs, managePlaybackPosition = false)
+            currentDecoder.finishPlaybackSeek()
+            currentDecoder.getCurrentPosition()
+            renderer?.resetPosition(currentDecoder.exactPositionMs)
+            true
+        } catch (_: Exception) {
+            false
         }
+    }
+
+    internal fun holdOutputUntil(mixerFrame: Long?) {
+        renderer?.holdOutputUntil(mixerFrame)
+    }
+
+    internal fun setOutputFade(fade: MixerFade?) {
+        renderer?.setOutputFade(fade)
     }
 
     private fun createRenderer(decoder: AudioDecoder): AudioRenderer =
@@ -247,9 +265,9 @@ class AudioPlayer(
             synchronized(preparationLock) {
                 it.setVolume(effectiveVolume())
                 it.normalizationGain = normalizationGain
-                if (trimLeadingSilenceOnStart) it.trimLeadingSilence()
             }
             it.setPlaybackSpeed(currentPlaybackSpeed)
+            it.setAutomixTempo(currentAutomixTempo)
             it.setPlaybackPitch(currentPlaybackPitch)
         }
 
@@ -548,7 +566,8 @@ class AudioPlayer(
                                     synchronized(seekLock) {
                                         if (seekRequestVersion == requestVersion && decoder === d) {
                                             d.finishPlaybackSeek()
-                                            r?.resetPosition(d.getCurrentPosition())
+                                            d.getCurrentPosition()
+                                            r?.resetPosition(d.exactPositionMs)
                                             completedSeekVersion = requestVersion
                                             activeSeekPosition = null
                                             synchronized(ptsLock) {
@@ -629,6 +648,11 @@ class AudioPlayer(
         require(speed.isFinite() && speed in 0.5f..2f)
         currentPlaybackSpeed = speed
         renderer?.setPlaybackSpeed(speed)
+    }
+
+    fun setAutomixTempo(tempo: Float) {
+        currentAutomixTempo = tempo
+        renderer?.setAutomixTempo(tempo)
     }
 
     fun getVolume(): Float = synchronized(preparationLock) { renderer?.getVolume() ?: effectiveVolume() }

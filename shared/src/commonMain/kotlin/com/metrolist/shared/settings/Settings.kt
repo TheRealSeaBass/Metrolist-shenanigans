@@ -498,6 +498,12 @@ class Settings(
     var crossfadeGapless by preference(true)
     var crossfadeCurve by preference(CrossfadeCurveKey, CrossfadeCurve.S_CURVE)
     var crossfadeAutomix by preference(CrossfadeAutomixKey, false)
+
+    /** Crossfade and AutoMix are alternative transitions; AutoMix wins if both were left on. */
+    val crossfadeActive: Boolean get() = crossfadeEnabled && !crossfadeAutomix
+
+    /** Either transition that overlaps two songs. */
+    val crossfadeOrAutomix: Boolean get() = crossfadeEnabled || crossfadeAutomix
     var sponsorBlockEnabled by preference(SponsorBlockEnabledKey, false)
     var skipSilence by preference(false)
     var skipSilenceInstant by preference(false)

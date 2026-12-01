@@ -14,10 +14,37 @@ import javax.sound.sampled.LineListener
 import javax.sound.sampled.LineUnavailableException
 import javax.sound.sampled.SourceDataLine
 import kotlin.concurrent.withLock
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.tanh
+
+/** A line written to the shared output, which can be held back to a given output frame and faded sample by sample. */
+internal interface MixedLine {
+    /** Output frame at which this line's frame [lineFrame] is, or will be, mixed while it keeps playing. */
+    fun mixerFrameOf(lineFrame: Long): Long
+
+    /** Keeps this line silent until the output reaches [mixerFrame]; null mixes it as soon as it has audio. */
+    fun holdUntil(mixerFrame: Long?)
+
+    fun setFade(fade: MixerFade?)
+}
+
+/** An equal-power fade in or out over [frames] output frames starting at output frame [startFrame]. */
+internal data class MixerFade(
+    val startFrame: Long,
+    val frames: Long,
+    val fadeIn: Boolean,
+) {
+    fun gain(frame: Long): Float {
+        val progress = if (frames <= 0L) 1f else ((frame - startFrame).toFloat() / frames).coerceIn(0f, 1f)
+        val angle = progress * PI.toFloat() / 2f
+        return if (fadeIn) sin(angle) else cos(angle)
+    }
+}
 
 class AudioOutputMixer internal constructor(
     private val openLine: (AudioFormat, Int) -> SourceDataLine,
@@ -140,9 +167,18 @@ class AudioOutputMixer internal constructor(
             return false
         }
         var bufferedFrames = 0
+        var silenceUntilHold = 0
         for (voice in voices) {
-            if (voice.started) bufferedFrames = maxOf(bufferedFrames, voice.bufferedFrames)
+            if (!voice.started || voice.bufferedFrames == 0) continue
+            val hold = voice.heldUntil
+            if (hold == null || hold <= writtenFrames) {
+                bufferedFrames = maxOf(bufferedFrames, voice.bufferedFrames)
+            } else {
+                silenceUntilHold = maxOf(silenceUntilHold, (hold - writtenFrames).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            }
         }
+        // A held voice still needs the output to advance to its start when nothing else is playing.
+        if (bufferedFrames == 0) bufferedFrames = silenceUntilHold
         if (bufferedFrames == 0) {
             if (voices.isNotEmpty()) {
                 wake.await()
@@ -178,7 +214,9 @@ class AudioOutputMixer internal constructor(
         val contributors = ArrayList<Voice>(2)
         for (voice in voices) {
             if (voice.started && voice.bufferedFrames > 0) {
-                voice.mixInto(mixBuffer, minOf(frames, voice.bufferedFrames))
+                val offset = ((voice.heldUntil ?: writtenFrames) - writtenFrames).coerceIn(0L, frames.toLong()).toInt()
+                if (offset >= frames) continue
+                voice.mixInto(mixBuffer, offset, minOf(frames - offset, voice.bufferedFrames), writtenFrames + offset)
                 contributors += voice
             }
         }
@@ -203,6 +241,7 @@ class AudioOutputMixer internal constructor(
             Chunk(
                 writtenFrames,
                 Array(contributors.size) { contributors[it] },
+                IntArray(contributors.size) { contributors[it].lastMixedOffset },
                 IntArray(contributors.size) { contributors[it].lastMixedFrames },
             ),
         )
@@ -231,8 +270,10 @@ class AudioOutputMixer internal constructor(
         pruneChunksLocked(head)
         var total = 0L
         for (chunk in chunks) {
-            val end = chunk.start + chunk.framesOf(voice)
-            if (end > head) total += end - maxOf(head, chunk.start)
+            val (offset, frames) = chunk.framesOf(voice)
+            val start = chunk.start + offset
+            val end = start + frames
+            if (end > head) total += end - maxOf(head, start)
         }
         return total
     }
@@ -291,15 +332,16 @@ class AudioOutputMixer internal constructor(
     private class Chunk(
         val start: Long,
         private val voices: Array<Voice?>,
+        private val offsets: IntArray,
         private val frames: IntArray,
     ) {
-        val lastFrame: Long = start + (frames.maxOrNull() ?: 0)
+        val lastFrame: Long = start + (frames.indices.maxOfOrNull { offsets[it] + frames[it] } ?: 0)
 
-        fun framesOf(voice: Voice): Int {
+        fun framesOf(voice: Voice): Pair<Int, Int> {
             for (index in voices.indices) {
-                if (voices[index] === voice) return frames[index]
+                if (voices[index] === voice) return offsets[index] to frames[index]
             }
-            return 0
+            return 0 to 0
         }
 
         fun forget(voice: Voice) {
@@ -325,7 +367,8 @@ class AudioOutputMixer internal constructor(
     private inner class Voice(
         private val voiceFormat: AudioFormat,
         private val capacity: Int,
-    ) : SourceDataLine {
+    ) : SourceDataLine,
+        MixedLine {
         private val ring = ByteArray(capacity)
         private val info = DataLine.Info(SourceDataLine::class.java, voiceFormat, capacity)
         private val gainControl = GainControl(this)
@@ -337,7 +380,10 @@ class AudioOutputMixer internal constructor(
         private var open = true
         var started = false
         var targetGain = 1f
+        var lastMixedOffset = 0
         var lastMixedFrames = 0
+        var heldUntil: Long? = null
+        private var fade: MixerFade? = null
 
         val bufferedFrames: Int get() = bufferedBytes / frameSize
 
@@ -355,13 +401,17 @@ class AudioOutputMixer internal constructor(
 
         fun mixInto(
             target: FloatArray,
+            offset: Int,
             frames: Int,
+            firstMixerFrame: Long,
         ) {
             val from = appliedGain
             val to = targetGain
-            var index = 0
+            val fade = fade
+            var index = offset * channels
             for (frame in 0 until frames) {
-                val gain = if (from == to) to else from + (to - from) * (frame + 1) / frames
+                val ramp = if (from == to) to else from + (to - from) * (frame + 1) / frames
+                val gain = if (fade == null) ramp else ramp * fade.gain(firstMixerFrame + frame)
                 for (channel in 0 until channels) {
                     val low = ring[readIndex].toInt() and 0xFF
                     val high = ring[readIndex + 1].toInt()
@@ -374,7 +424,21 @@ class AudioOutputMixer internal constructor(
             appliedGain = to
             bufferedBytes -= frames * frameSize
             consumedFrames += frames
+            lastMixedOffset = offset
             lastMixedFrames = frames
+        }
+
+        override fun mixerFrameOf(lineFrame: Long): Long = lock.withLock { writtenFrames + lineFrame - consumedFrames }
+
+        override fun holdUntil(mixerFrame: Long?) {
+            lock.withLock {
+                heldUntil = mixerFrame
+                wake.signalAll()
+            }
+        }
+
+        override fun setFade(fade: MixerFade?) {
+            lock.withLock { this.fade = fade }
         }
 
         private fun freeBytesLocked(): Int = (capacity - bufferedBytes - inFlightFramesLocked(this).toInt() * frameSize).coerceAtLeast(0)
