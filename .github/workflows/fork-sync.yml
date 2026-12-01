@@ -1,0 +1,63 @@
+name: Sync with Metrolist
+
+# Merges Metrolist's main into this fork's main, never the other way round, and builds the result.
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge Metrolist main
+    if: github.repository != 'MetrolistGroup/Metrolist'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    env:
+      HAS_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN != '' }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          # Pushing a merge that changes workflow files needs a token with the Workflows permission.
+          token: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+
+      - name: Merge Metrolist main
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/MetrolistGroup/Metrolist.git main
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "main already contains Metrolist main."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit -m "Merge Metrolist main" FETCH_HEAD; then
+            git merge --abort
+            echo "::error::Metrolist main conflicts with this fork. Merge it by hand with: git pull https://github.com/MetrolistGroup/Metrolist.git main"
+            exit 1
+          fi
+          git push origin HEAD:main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # A push made with the workflow token starts no workflows; a personal token's push starts the build itself.
+      - name: Build the merged main
+        if: steps.merge.outputs.changed == 'true' && env.HAS_SYNC_TOKEN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run fork-nightly.yml --ref main
