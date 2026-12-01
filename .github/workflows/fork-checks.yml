@@ -1,0 +1,147 @@
+name: Fork checks
+
+# Runs the Android, desktop and repository checks for this fork's pull requests on GitHub-hosted runners. Metrolist's
+# own CI waits for runners that only the Metrolist repository has.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Select checks and repository checks
+    if: github.repository != 'MetrolistGroup/Metrolist'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      android: ${{ steps.paths.outputs.android }}
+      desktop: ${{ steps.paths.outputs.desktop }}
+    steps:
+      - name: Check out repository history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select platform checks
+        id: paths
+        uses: ./.github/actions/ci-changes
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+
+      - name: Check scripts and hooks
+        run: |
+          node --test .github/scripts/*.test.cjs
+          bash -n scripts/build_ios.sh
+          python3 scripts/check_compose_resource_escapes.py
+          python3 scripts/test_compose_resource_escapes.py
+          python3 scripts/check_translation_mechanics.py
+          python3 scripts/test_translation_mechanics.py
+          python3 scripts/test_hooks.py
+          python3 scripts/test_build_ios.py
+          python3 scripts/test_metromem.py
+          python3 -m unittest discover -s .github/tests
+          python3 -m unittest discover -s scripts/desktop-native-image -p test_native_pipeline.py
+          python3 scripts/test_build_appimage.py
+          python3 scripts/test_linux_appimage_apprun.py
+          python3 scripts/test_distribution.py
+          python3 scripts/test_generate_altstore_source.py
+          python3 .github/actions/upload-desktop-sentry/test_verify_metadata.py
+
+  android:
+    name: Android
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        shell: bash
+        # Hosted runners start with about 14 GB free, less than an Android build with its caches needs.
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: fork-android-checks
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: platform-tools
+
+      - name: Build and check Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :androidApp:assembleDebug :androidApp:lintDebug :androidApp:testDebugUnitTest \
+            :shared:testAndroidHostTest :androidApp:ktlintCheck \
+            --no-daemon --max-workers="$(nproc)" -Pmetrolist.sourceRevision= \
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
+      - name: Upload lint report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-lint-report
+          path: androidApp/build/reports/lint*
+          if-no-files-found: ignore
+
+  desktop:
+    name: Desktop
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        shell: bash
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: fork-desktop-checks
+
+      - name: Build and check desktop
+        shell: bash
+        env:
+          JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
+        run: |
+          set -euo pipefail
+          ./gradlew :desktopApp:compileKotlinJvm :desktopApp:jvmTest :desktopApp:ktlintCheck :shared:desktopTest \
+            :shared:verifyDesktopJarIntegrity :shared:ktlintCheck :listenTogetherProto:ktlintCheck \
+            --no-daemon --max-workers="$(nproc)" -Pmetrolist.sourceRevision= \
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-test-reports
+          path: |
+            shared/build/reports/tests
+            desktopApp/build/reports/tests
+          if-no-files-found: ignore
