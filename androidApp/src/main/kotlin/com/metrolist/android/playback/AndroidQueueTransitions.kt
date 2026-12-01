@@ -613,15 +613,20 @@ internal class AndroidQueueTransitions(
         resource: PlaybackResource,
         instanceId: Long,
     ) {
-        if (!awaitOutgoingPosition(instanceId, plannedMix.startAtMs - AUTOMIX_COMMIT_LEAD_MS)) return
-        if (nextTrackPreloadToken != token || !isPreloadedPlaybackModeCurrent() || !player.isPreloadedPlaybackActive(token)) return
-        val plan = plannedMix.startingNoEarlierThan(player.getRealtimePositionMs() + AUTOMIX_COMMIT_LEAD_MS / 2)
-        if (plan == null) {
-            // Too little is left to mix in step, so the prepared song starts at the end at its own tempo.
-            player.setNextTempo(1f)
+        val plan =
+            if (awaitOutgoingPosition(instanceId, plannedMix.startAtMs - AUTOMIX_COMMIT_LEAD_MS) &&
+                nextTrackPreloadToken == token && isPreloadedPlaybackModeCurrent() && player.isPreloadedPlaybackActive(token)
+            ) {
+                plannedMix.startingNoEarlierThan(player.getRealtimePositionMs() + AUTOMIX_COMMIT_LEAD_MS / 2)
+            } else {
+                null
+            }
+        val nextSong = nextTrackPreloadSong ?: player.songQueue.value.firstOrNull { it.id == token.queueSongId }
+        if (plan == null || nextSong == null) {
+            // Without a mix, a song still prepared for one starts at the end at its own tempo.
+            if (nextTrackPreloadToken == token) player.setNextTempo(1f)
             return
         }
-        val nextSong = nextTrackPreloadSong ?: player.songQueue.value.firstOrNull { it.id == token.queueSongId } ?: return
         isCrossfading = true
         player.setNextCommitted(true)
         crossfadeCompletionGuard.arm(instanceId)

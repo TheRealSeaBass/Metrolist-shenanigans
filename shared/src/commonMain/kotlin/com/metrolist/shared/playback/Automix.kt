@@ -278,8 +278,8 @@ class AutomixSectionAnalyzer(
     private var historyIndex = 0
     private var frames = 0L
     private val window = FloatArray(FRAME_SIZE) { (0.5 - 0.5 * cos(2.0 * PI * it / FRAME_SIZE)).toFloat() }
-    private val real = DoubleArray(FRAME_SIZE)
-    private val imaginary = DoubleArray(FRAME_SIZE)
+    private val frame = DoubleArray(FRAME_SIZE)
+    private val spectrum = RealSpectrum(FRAME_SIZE)
     private val bins = minOf(FRAME_SIZE / 2, MAX_ONSET_HZ * FRAME_SIZE / sampleRate.coerceAtLeast(1))
     private val kickBins = (KICK_MAX_HZ * FRAME_SIZE / sampleRate.coerceAtLeast(1)).coerceIn(1, bins)
     private val previous = FloatArray(bins + 1)
@@ -310,7 +310,7 @@ class AutomixSectionAnalyzer(
         monoSum = 0f
         if (++blockFill == blockFrames) closeBlock()
         history[historyIndex] = mono
-        historyIndex = (historyIndex + 1) % FRAME_SIZE
+        if (++historyIndex == FRAME_SIZE) historyIndex = 0
         frames++
         if (frames >= FRAME_SIZE && (frames - FRAME_SIZE) % HOP_SIZE == 0L) onsetFrame()
     }
@@ -329,15 +329,14 @@ class AutomixSectionAnalyzer(
 
     private fun onsetFrame() {
         for (index in 0 until FRAME_SIZE) {
-            real[index] = (history[(historyIndex + index) % FRAME_SIZE] * window[index]).toDouble()
-            imaginary[index] = 0.0
+            val sample = history[(historyIndex + index).let { if (it >= FRAME_SIZE) it - FRAME_SIZE else it }]
+            frame[index] = (sample * window[index]).toDouble()
         }
-        fft(real, imaginary)
+        val magnitudes = spectrum.magnitudes(frame, bins)
         var flux = 0f
         var kickFlux = 0f
         for (bin in 1..bins) {
-            val magnitude = sqrt(real[bin] * real[bin] + imaginary[bin] * imaginary[bin])
-            val compressed = ln(1.0 + 100.0 * magnitude).toFloat()
+            val compressed = ln(1.0 + 100.0 * magnitudes[bin]).toFloat()
             if (hasPrevious && compressed > previous[bin]) {
                 flux += compressed - previous[bin]
                 if (bin <= kickBins) kickFlux += compressed - previous[bin]
@@ -646,49 +645,78 @@ private fun parabolicOffset(
     return if (abs(denominator) < 1e-12) 0.0 else (0.5 * (left - right) / denominator).coerceIn(-0.5, 0.5)
 }
 
-private fun fft(
-    real: DoubleArray,
-    imaginary: DoubleArray,
+/**
+ * Magnitude spectrum of a real frame through one complex FFT of half its length, with precomputed twiddles: half the
+ * work of a complex FFT of the whole frame, which matters on slow phones that analyze while they play.
+ */
+private class RealSpectrum(
+    private val size: Int,
 ) {
-    val size = real.size
-    var j = 0
-    for (i in 1 until size) {
-        var bit = size shr 1
-        while (j and bit != 0) {
-            j = j xor bit
-            bit = bit shr 1
-        }
-        j = j xor bit
-        if (i < j) {
-            real[i] = real[j].also { real[j] = real[i] }
-            imaginary[i] = imaginary[j].also { imaginary[j] = imaginary[i] }
-        }
-    }
-    var length = 2
-    while (length <= size) {
-        val angle = -2.0 * PI / length
-        val stepReal = cos(angle)
-        val stepImaginary = sin(angle)
-        var start = 0
-        while (start < size) {
-            var wReal = 1.0
-            var wImaginary = 0.0
-            for (k in 0 until length / 2) {
-                val evenIndex = start + k
-                val oddIndex = evenIndex + length / 2
-                val oddReal = real[oddIndex] * wReal - imaginary[oddIndex] * wImaginary
-                val oddImaginary = real[oddIndex] * wImaginary + imaginary[oddIndex] * wReal
-                real[oddIndex] = real[evenIndex] - oddReal
-                imaginary[oddIndex] = imaginary[evenIndex] - oddImaginary
-                real[evenIndex] += oddReal
-                imaginary[evenIndex] += oddImaginary
-                val nextReal = wReal * stepReal - wImaginary * stepImaginary
-                wImaginary = wReal * stepImaginary + wImaginary * stepReal
-                wReal = nextReal
+    private val half = size / 2
+    private val real = DoubleArray(half)
+    private val imaginary = DoubleArray(half)
+    private val magnitudes = DoubleArray(half + 1)
+    private val reversed =
+        IntArray(half) { index ->
+            var result = 0
+            var value = index
+            var bits = half shr 1
+            while (bits > 0) {
+                result = (result shl 1) or (value and 1)
+                value = value shr 1
+                bits = bits shr 1
             }
-            start += length
+            result
         }
-        length = length shl 1
+    private val twiddleReal = DoubleArray(half / 2) { cos(-2.0 * PI * it / half) }
+    private val twiddleImaginary = DoubleArray(half / 2) { sin(-2.0 * PI * it / half) }
+    private val splitReal = DoubleArray(half) { cos(-2.0 * PI * it / size) }
+    private val splitImaginary = DoubleArray(half) { sin(-2.0 * PI * it / size) }
+
+    /** Magnitudes of bins 1..[maxBin] of [input]; valid until the next call. */
+    fun magnitudes(
+        input: DoubleArray,
+        maxBin: Int,
+    ): DoubleArray {
+        for (index in 0 until half) {
+            val target = reversed[index]
+            real[target] = input[2 * index]
+            imaginary[target] = input[2 * index + 1]
+        }
+        var length = 2
+        while (length <= half) {
+            val step = half / length
+            val span = length / 2
+            var start = 0
+            while (start < half) {
+                for (k in 0 until span) {
+                    val even = start + k
+                    val odd = even + span
+                    val wReal = twiddleReal[k * step]
+                    val wImaginary = twiddleImaginary[k * step]
+                    val oddReal = real[odd] * wReal - imaginary[odd] * wImaginary
+                    val oddImaginary = real[odd] * wImaginary + imaginary[odd] * wReal
+                    real[odd] = real[even] - oddReal
+                    imaginary[odd] = imaginary[even] - oddImaginary
+                    real[even] += oddReal
+                    imaginary[even] += oddImaginary
+                }
+                start += length
+            }
+            length = length shl 1
+        }
+        // The even and odd samples were packed as one complex signal; separate their spectra and recombine them.
+        for (bin in 1..minOf(maxBin, half - 1)) {
+            val mirror = half - bin
+            val evenReal = (real[bin] + real[mirror]) / 2.0
+            val evenImaginary = (imaginary[bin] - imaginary[mirror]) / 2.0
+            val oddReal = (imaginary[bin] + imaginary[mirror]) / 2.0
+            val oddImaginary = (real[mirror] - real[bin]) / 2.0
+            val spectrumReal = evenReal + oddReal * splitReal[bin] - oddImaginary * splitImaginary[bin]
+            val spectrumImaginary = evenImaginary + oddReal * splitImaginary[bin] + oddImaginary * splitReal[bin]
+            magnitudes[bin] = sqrt(spectrumReal * spectrumReal + spectrumImaginary * spectrumImaginary)
+        }
+        return magnitudes
     }
 }
 

@@ -2191,9 +2191,14 @@ object PlayerState {
                         } else {
                             0L
                         }
-                    // AutoMix opens the next song itself, shortly before the mix it planned.
-                    val preparationLeadMs = if (automix && !gapless) 0L else TRANSITION_PREPARATION_LEAD_MS
-                    player.setTransitionSampling(player.currentPlaybackInstanceId, threshold, threshold + preparationLeadMs)
+                    // AutoMix opens the next song itself, shortly before the mix it planned, and samples finely only near it.
+                    val automixPlans = automix && !gapless
+                    val preparationLeadMs = if (automixPlans) 0L else TRANSITION_PREPARATION_LEAD_MS
+                    player.setTransitionSampling(
+                        player.currentPlaybackInstanceId,
+                        threshold.takeUnless { automixPlans },
+                        threshold + preparationLeadMs,
+                    )
                     if (remaining in 1L..(threshold + preparationLeadMs) &&
                         pos > DESKTOP_PRELOAD_MIN_POSITION_MS && repeatMode != RepeatMode.ONE
                     ) {

@@ -7,6 +7,7 @@ import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Process
 import com.metrolist.shared.playback.AutomixSection
 import com.metrolist.shared.playback.AutomixSectionAnalyzer
 import com.metrolist.shared.playback.SeekableMediaSource
@@ -27,6 +28,23 @@ internal object AutomixSectionScanner {
         isActive: () -> Boolean,
     ): AutomixSection? {
         if (!resource.isDirectFile || resource.isLive) return null
+        // Reading ahead must never take time from the audio threads of the song that is playing.
+        val priority = Process.getThreadPriority(Process.myTid())
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        return try {
+            decode(context, resource, fromMs, lengthMs, isActive)
+        } finally {
+            Process.setThreadPriority(priority)
+        }
+    }
+
+    private fun decode(
+        context: Context,
+        resource: PlaybackResource,
+        fromMs: Long,
+        lengthMs: Long,
+        isActive: () -> Boolean,
+    ): AutomixSection? {
         val url = resource.url
         val extractor = MediaExtractor()
         var source: SeekableMediaSource? = null
