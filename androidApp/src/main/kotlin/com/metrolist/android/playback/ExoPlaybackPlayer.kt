@@ -2261,6 +2261,7 @@ class ExoPlaybackPlayer(
     }
 
     private fun cancelNextIfQueueTargetChanged() {
+        if (nextStarted) keepStartedNextAfterCurrent()
         if (isPreloadedQueueTargetChanged(nextToken, queue.peekNext()?.id) ||
             (
                 nextPlaylistIndex != C.INDEX_UNSET &&
@@ -2272,6 +2273,15 @@ class ExoPlaybackPlayer(
         ) {
             cancelNextInternal()
         }
+    }
+
+    // A started crossfade is already playing the next song, so songs added or moved in front of it go after it.
+    private fun keepStartedNextAfterCurrent() {
+        val songId = nextToken?.queueSongId ?: return
+        val state = queue.state.value
+        val target = state.currentIndex + 1
+        val index = (target until state.entries.size).firstOrNull { state.entries[it].song.id == songId } ?: return
+        if (index > target) queue.move(index, target)
     }
 
     private fun removeFinishedPlaylistItems() {
