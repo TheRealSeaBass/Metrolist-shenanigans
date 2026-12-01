@@ -7,8 +7,6 @@ import com.metrolist.shared.equalizer.EqualizerProfiles
 import com.metrolist.shared.equalizer.MAX_AUDIO_BOOST_DB
 import com.metrolist.shared.equalizer.MIN_AUDIO_PREAMP_DB
 import com.metrolist.shared.equalizer.ParametricEqualizer
-import com.metrolist.shared.playback.AUTOMIX_MAX_LEADING_TRIM_MS
-import com.metrolist.shared.playback.AUTOMIX_SILENCE_PEAK
 import com.metrolist.shared.playback.AutomixLevelMeter
 import com.metrolist.shared.playback.normalizationBoostPcm16
 import com.metrolist.shared.settings.Settings
@@ -18,8 +16,8 @@ import java.util.ArrayDeque
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.FloatControl
 import javax.sound.sampled.SourceDataLine
-import kotlin.math.abs
 import kotlin.math.log10
+import kotlin.math.roundToLong
 
 private data class RenderedAudioChunk(
     val data: ByteArray,
@@ -78,6 +76,8 @@ class AudioRenderer internal constructor(
     private var processorSpeed = 1f
     private var processorPitch = 1f
     private var positionSpeed = 1f
+    private var automixTempo = 1f
+    private var automixStretcher: AutomixTempoStretcher? = null
     private var writtenFrameCount = 0L
 
     // Retain the unplayed tail so a replacement line can replay frames accepted by a closed device.
@@ -102,16 +102,29 @@ class AudioRenderer internal constructor(
     private val positionClock = AudioPositionClock(audioFormat.sampleRate)
     private val silenceSkipper = PcmSilenceSkipper(sampleRate, channelCount)
     private val automixMeter = AutomixLevelMeter(sampleRate, channelCount)
-    private var leadingSilenceTrim = false
-    private var leadingTrimmedFrames = 0L
 
     fun automixBodyDb(): Float? = automixMeter.bodyDb()
 
-    fun trimLeadingSilence() {
+    /** Frame of this renderer's output line that carries [mediaMs], at the current speed. */
+    internal fun outputLineFrameAt(mediaMs: Long): Long? =
         synchronized(safeLock) {
-            leadingSilenceTrim = true
-            leadingTrimmedFrames = 0L
+            positionClock.lineFrameAt(mediaMs)?.minus(lineFrameOffset)
         }
+
+    /** Shared-output frame at which this track reaches [mediaMs], while it keeps playing at its current speed. */
+    internal fun outputMixerFrameAt(mediaMs: Long): Long? =
+        synchronized(safeLock) {
+            val mixed = line as? MixedLine ?: return null
+            val lineFrame = positionClock.lineFrameAt(mediaMs) ?: return null
+            mixed.mixerFrameOf(lineFrame - lineFrameOffset)
+        }
+
+    internal fun holdOutputUntil(mixerFrame: Long?) {
+        synchronized(safeLock) { (line as? MixedLine)?.holdUntil(mixerFrame) }
+    }
+
+    internal fun setOutputFade(fade: MixerFade?) {
+        synchronized(safeLock) { (line as? MixedLine)?.setFade(fade) }
     }
 
     fun isLongSilence(): Boolean =
@@ -139,15 +152,14 @@ class AudioRenderer internal constructor(
                 if (closed) return
                 if (!isCurrent()) return
                 reopenOutputLineIfClosed()
-                val source = if (leadingSilenceTrim) trimLeadingSilenceLocked(data) else data
-                if (source.isEmpty()) return
-                meterLocked(source)
+                meterLocked(data)
                 val current = configuration()
                 equalizer.update(current.profile)
                 val boostDb = current.preampDb.coerceIn(MIN_AUDIO_PREAMP_DB, MAX_AUDIO_BOOST_DB)
-                val equalized = equalize(source, boostDb)
+                val equalized = equalize(data, boostDb)
                 val (enabled, instant) = silenceSettings()
                 val input = silenceSkipper.process(equalized, enabled, instant, positionClock::skipSilence)
+                val stretched = stretchLocked(input)
                 val chunks =
                     buildList {
                         if (
@@ -172,9 +184,9 @@ class AudioRenderer internal constructor(
                             tempoProcessor?.setSpeed(playbackSpeed)
                             processorSpeed = playbackSpeed
                         }
-                        if (input.isNotEmpty()) {
-                            tempoProcessor?.process(input) { add(RenderedAudioChunk(it, processorSpeed)) }
-                                ?: add(RenderedAudioChunk(input, 1f))
+                        for ((piece, tempo) in stretched) {
+                            tempoProcessor?.process(piece) { add(RenderedAudioChunk(it, processorSpeed * tempo)) }
+                                ?: add(RenderedAudioChunk(piece, tempo))
                         }
                     }
                 chunks to outputGeneration
@@ -183,29 +195,6 @@ class AudioRenderer internal constructor(
         for (chunk in output) {
             if (!writeOutput(chunk.data, generation, chunk.playbackSpeed, isCurrent)) return
         }
-    }
-
-    private fun trimLeadingSilenceLocked(data: ByteArray): ByteArray {
-        val frameBytes = audioFormat.frameSize
-        var offset = 0
-        while (offset + frameBytes <= data.size) {
-            var peak = 0
-            for (channel in 0 until channelCount) {
-                val index = offset + channel * 2
-                peak = maxOf(peak, abs((data[index].toInt() and 0xFF) or (data[index + 1].toInt() shl 8)))
-            }
-            if (peak > AUTOMIX_SILENCE_PEAK) break
-            offset += frameBytes
-        }
-        val frames = offset / frameBytes
-        if (frames > 0) {
-            positionClock.skipSilence(silenceSkipper.outputFrames, frames.toLong())
-            leadingTrimmedFrames += frames
-        }
-        if (offset < data.size || leadingTrimmedFrames * 1_000L >= AUTOMIX_MAX_LEADING_TRIM_MS * sampleRate) {
-            leadingSilenceTrim = false
-        }
-        return if (offset == 0) data else data.copyOfRange(offset, data.size)
     }
 
     private fun meterLocked(data: ByteArray) {
@@ -544,7 +533,33 @@ class AudioRenderer internal constructor(
         return result
     }
 
-    fun resetPosition(mediaMs: Long) {
+    /** Applies AutoMix's tempo factor on top of the playback speed, gliding without dropping audio. */
+    fun setAutomixTempo(tempo: Float) {
+        require(tempo.isFinite() && tempo > 0f)
+        synchronized(safeLock) {
+            automixTempo = tempo
+            automixStretcher?.tempo = tempo
+            if (!hasWrittenAudio) {
+                positionSpeed = playbackSpeed * tempo
+                positionClock.setPendingSpeed(writtenFrameCount, positionSpeed)
+            }
+        }
+    }
+
+    private fun stretchLocked(input: ByteArray): List<Pair<ByteArray, Float>> {
+        if (automixTempo == 1f && automixStretcher == null) return if (input.isEmpty()) emptyList() else listOf(input to 1f)
+        val stretcher = automixStretcher ?: AutomixTempoStretcher(sampleRate, channelCount).also { automixStretcher = it }
+        stretcher.tempo = automixTempo
+        val pieces = ArrayList<Pair<ByteArray, Float>>()
+        if (input.isNotEmpty()) stretcher.process(input) { data, tempo -> pieces += data to tempo }
+        if (stretcher.isIdentity) {
+            stretcher.finish { data, tempo -> pieces += data to tempo }
+            automixStretcher = null
+        }
+        return pieces
+    }
+
+    fun resetPosition(mediaMs: Double) {
         synchronized(safeLock) {
             outputGeneration++
             expectingOutput = false
@@ -557,8 +572,9 @@ class AudioRenderer internal constructor(
             replayOutputChunks = emptyList()
             replayOutputChunkIndex = 0
             replayOutputChunkOffset = 0
-            positionSpeed = playbackSpeed
-            positionClock.reset(mediaMs, lineFrame, playbackSpeed)
+            positionSpeed = playbackSpeed * automixTempo
+            automixStretcher?.clear()
+            positionClock.reset(mediaMs, lineFrame, positionSpeed)
             silenceSkipper.reset()
             hasWrittenAudio = false
         }
@@ -610,9 +626,9 @@ class AudioRenderer internal constructor(
             replayOutputChunkOffset = 0
             tempoProcessor?.close()
             tempoProcessor = null
+            automixStretcher?.clear()
             equalizer.reset()
             silenceSkipper.reset()
-            leadingSilenceTrim = false
             if (line.isOpen) {
                 line.flush()
             }
@@ -645,12 +661,14 @@ class AudioRenderer internal constructor(
                 expectingOutput = false
                 val chunks =
                     buildList {
-                        val tail = silenceSkipper.drain()
-                        if (tail.isNotEmpty()) {
-                            tempoProcessor?.process(tail) { add(RenderedAudioChunk(it, processorSpeed)) }
-                                ?: add(RenderedAudioChunk(tail, 1f))
+                        val tail = stretchLocked(silenceSkipper.drain()).toMutableList()
+                        automixStretcher?.finish { data, tempo -> tail += data to tempo }
+                        automixStretcher = null
+                        for ((piece, tempo) in tail) {
+                            tempoProcessor?.process(piece) { add(RenderedAudioChunk(it, processorSpeed * tempo)) }
+                                ?: add(RenderedAudioChunk(piece, tempo))
                         }
-                        tempoProcessor?.process(null) { add(RenderedAudioChunk(it, processorSpeed)) }
+                        tempoProcessor?.process(null) { add(RenderedAudioChunk(it, processorSpeed * automixTempo)) }
                     }
                 chunks to outputGeneration
             }
@@ -727,6 +745,7 @@ class AudioRenderer internal constructor(
             hasWrittenAudio = false
             tempoProcessor?.close()
             tempoProcessor = null
+            automixStretcher = null
             if (line.isOpen) {
                 line.flush()
                 line.stop()
@@ -739,13 +758,14 @@ class AudioRenderer internal constructor(
 internal class AudioPositionClock(
     private val sampleRate: Float,
 ) {
+    // Media time stays fractional: tempo ramps start a segment every few blocks, and rounding each one would drift.
     private data class Segment(
         val lineFrame: Long,
-        val mediaMs: Long,
+        val mediaMs: Double,
         val speed: Float,
     )
 
-    private val segments = mutableListOf(Segment(0L, 0L, 1f))
+    private val segments = mutableListOf(Segment(0L, 0.0, 1f))
     private var lastPositionMs = 0L
     private var anchorMs = 0L
     private var skippedFrames = 0L
@@ -769,21 +789,39 @@ internal class AudioPositionClock(
     ) {
         if (skippedFrames == 0L) return
         // Anchor trailing silence at the actual output boundary because tempo filters round frame counts.
-        segments += Segment(lineFrame, anchorMs + (outputFrames * 1_000.0 / sampleRate).toLong(), segments.last().speed)
+        segments += Segment(lineFrame, (anchorMs + (outputFrames * 1_000.0 / sampleRate).toLong()).toDouble(), segments.last().speed)
     }
 
     @Synchronized
     fun reset(
-        mediaMs: Long,
+        mediaMs: Double,
         lineFrame: Long,
         playbackSpeed: Float,
     ) {
-        lastPositionMs = mediaMs.coerceAtLeast(0L)
+        val start = mediaMs.coerceAtLeast(0.0)
+        lastPositionMs = start.toLong()
         anchorMs = lastPositionMs
         skippedFrames = 0
         silenceOffsets.clear()
         segments.clear()
-        segments += Segment(lineFrame, lastPositionMs, playbackSpeed)
+        segments += Segment(lineFrame, start, playbackSpeed)
+    }
+
+    @Synchronized
+    fun lineFrameAt(mediaMs: Long): Long? {
+        if (sampleRate <= 0f) return null
+        val segment = segments.last()
+        return segment.lineFrame + ((mediaMs - segment.mediaMs) * sampleRate / (1_000.0 * segment.speed)).roundToLong()
+    }
+
+    /** Sets the speed of frames not written yet, when nothing has been written since the last [reset]. */
+    @Synchronized
+    fun setPendingSpeed(
+        lineFrame: Long,
+        playbackSpeed: Float,
+    ) {
+        val last = segments.last()
+        if (segments.size == 1 && last.lineFrame == lineFrame) segments[0] = last.copy(speed = playbackSpeed)
     }
 
     @Synchronized
@@ -816,7 +854,5 @@ internal class AudioPositionClock(
     private fun positionIn(
         segment: Segment,
         lineFrame: Long,
-    ): Long =
-        segment.mediaMs +
-            (((lineFrame - segment.lineFrame).coerceAtLeast(0L) * 1_000.0 * segment.speed) / sampleRate).toLong()
+    ): Double = segment.mediaMs + ((lineFrame - segment.lineFrame).coerceAtLeast(0L) * 1_000.0 * segment.speed) / sampleRate
 }

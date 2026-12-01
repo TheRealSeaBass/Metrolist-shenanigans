@@ -142,6 +142,9 @@ class AudioDecoder private constructor(
             (frameGrabberInputStream() as? PlaybackPositionInput)?.updatePlaybackPosition(position)
         }
 
+    /** Start of the next decoded frame, without rounding down to whole milliseconds. */
+    val exactPositionMs: Double get() = frameGrabber.timestamp / 1000.0
+
     val streamFailure: Throwable?
         get() = (frameGrabberInputStream() as? PlaybackPositionInput)?.streamFailure
 

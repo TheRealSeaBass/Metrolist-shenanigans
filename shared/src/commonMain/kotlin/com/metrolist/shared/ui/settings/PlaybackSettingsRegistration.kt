@@ -262,22 +262,11 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 id = "crossfadeEnabled",
                 title = stringResource(Res.string.crossfade),
                 description = stringResource(Res.string.track_transition_fade_desc),
-                checked = settings.crossfadeEnabled,
+                checked = settings.crossfadeActive,
             ) {
                 settings.crossfadeEnabled = it
+                if (it) settings.crossfadeAutomix = false
                 host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
-            }
-            if (host.platform != SettingsPlatform.IOS) {
-                switch(
-                    id = "crossfadeAutomix",
-                    title = stringResource(Res.string.crossfade_automix),
-                    description = stringResource(Res.string.crossfade_automix_desc),
-                    checked = settings.crossfadeAutomix,
-                    enabled = settings.crossfadeEnabled,
-                ) {
-                    settings.crossfadeAutomix = it
-                    host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
-                }
             }
             inlineSlider(
                 id = "crossfadeDuration",
@@ -292,7 +281,7 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 defaultValue = settings.defaultValue(settings::crossfadeDuration),
                 range = 1f..15f,
                 steps = 13,
-                enabled = settings.crossfadeEnabled,
+                enabled = settings.crossfadeActive,
             ) {
                 settings.crossfadeDuration = it.roundToInt().toFloat()
                 host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
@@ -303,7 +292,7 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 valueLabel = curveChoices.first { it.id == settings.crossfadeCurve.name }.label,
                 choices = curveChoices,
                 selectedChoiceId = settings.crossfadeCurve.name,
-                enabled = settings.crossfadeEnabled,
+                enabled = settings.crossfadeActive,
                 description =
                     stringResource(
                         when (settings.crossfadeCurve) {
@@ -321,10 +310,22 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 title = stringResource(Res.string.crossfade_gapless),
                 description = stringResource(Res.string.crossfade_gapless_desc),
                 checked = settings.crossfadeGapless,
-                enabled = settings.crossfadeEnabled,
+                enabled = settings.crossfadeActive,
             ) {
                 settings.crossfadeGapless = it
                 host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
+            }
+            if (host.platform != SettingsPlatform.IOS) {
+                switch(
+                    id = "crossfadeAutomix",
+                    title = stringResource(Res.string.crossfade_automix),
+                    description = stringResource(Res.string.crossfade_automix_desc),
+                    checked = settings.crossfadeAutomix,
+                ) {
+                    settings.crossfadeAutomix = it
+                    if (it) settings.crossfadeEnabled = false
+                    host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
+                }
             }
         }
         group("queue", stringResource(Res.string.queue)) {
