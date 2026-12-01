@@ -115,7 +115,7 @@ internal class AndroidQueueTransitions(
 
     fun observe(sleepTimer: SleepTimerController) {
         player.consumePreloadedNext = { consumePreloadedNext(player.currentPlaybackInstanceId) }
-        player.finishTransitionForSeek = ::finishAutomixForSeek
+        player.finishTransitionAt = ::finishAutomixAt
 
         scope.launch {
             nextTrackPreloadTriggers(
@@ -551,9 +551,12 @@ internal class AndroidQueueTransitions(
             }
     }
 
-    /** Ends the AutoMix under way when a seek to [targetMs] goes forward, moving on to the song coming in. */
-    fun finishAutomixForSeek(targetMs: Long): Boolean {
-        if (!automixRunning || targetMs <= player.getRealtimePositionMs()) return false
+    /**
+     * Ends the AutoMix under way when the playing song moves forward to [targetMs], moving on to the song coming in.
+     * A paused mix is left to the seek or skip, since the mix only advances while it plays.
+     */
+    fun finishAutomixAt(targetMs: Long): Boolean {
+        if (!automixRunning || !player.isPlaying.value || targetMs <= player.getRealtimePositionMs()) return false
         automixFinishRequested = true
         return true
     }
@@ -941,6 +944,8 @@ internal class AndroidQueueTransitions(
             cancelNextTrackPreload()
             return false
         }
+        // A song prepared for an AutoMix that did not happen plays at its own tempo.
+        player.setNextTempo(1f)
         val swapped = player.swapToPreloadedQueueNext(token, resource, preloadedQueueSongForPromotion())
         nextTrackPreloadJob = null
         nextTrackPreloadToken = null

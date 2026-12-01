@@ -3452,6 +3452,8 @@ object PlayerState {
             clearSleepTimer()
             return
         }
+        // Next during an AutoMix moves on to the song already coming in rather than starting it over.
+        if (!fromEOF && !fromFailure && !castManager.state.value.isConnected && transitions.finishMix()) return
 
         val startPlaying =
             if (fromEOF || fromFailure || fromListenTogether || fromRemoteControl || castManager.state.value.isConnected) {

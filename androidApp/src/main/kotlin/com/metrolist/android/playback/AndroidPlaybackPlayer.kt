@@ -187,8 +187,11 @@ interface AndroidPlaybackPlayer {
     var consumePreloadedNext: (() -> Boolean)?
     var startPreloadedNextAtEof: ((Long) -> Unit)?
 
-    /** Asked before a seek in the current song to the given position; true when it ends a running AutoMix instead. */
-    var finishTransitionForSeek: ((Long) -> Boolean)?
+    /**
+     * Asked before the current song moves forward to the given position, by a seek or, with [Long.MAX_VALUE], by Next.
+     * True when that ends a running AutoMix instead.
+     */
+    var finishTransitionAt: ((Long) -> Boolean)?
 
     fun skipToNext(resumePlayback: Boolean = wantsPlayback)
 

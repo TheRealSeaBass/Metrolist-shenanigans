@@ -1184,7 +1184,7 @@ class ExoPlaybackPlayer(
         source: PlaybackSeekSource,
     ) {
         if (currentSong.value?.isLive == true) return
-        if (finishTransitionForSeek?.invoke(position.coerceAtLeast(0L)) == true) return
+        if (finishTransitionAt?.invoke(position.coerceAtLeast(0L)) == true) return
         onPlaybackCommand()
         if (nextStarted) cancelNextInternal()
         val target = position.coerceAtLeast(0L)
@@ -1509,9 +1509,10 @@ class ExoPlaybackPlayer(
     override var onPreloadedPlaybackCommitted: ((SongItem, PlaybackResource) -> Unit)? = null
     override var consumePreloadedNext: (() -> Boolean)? = null
     override var startPreloadedNextAtEof: ((Long) -> Unit)? = null
-    override var finishTransitionForSeek: ((Long) -> Boolean)? = null
+    override var finishTransitionAt: ((Long) -> Boolean)? = null
 
     override fun skipToNext(resumePlayback: Boolean) {
+        if (finishTransitionAt?.invoke(Long.MAX_VALUE) == true) return
         advanceWithPreloadedNext(
             ready =
                 resumePlayback && wantsPlayback && !nextStarted &&

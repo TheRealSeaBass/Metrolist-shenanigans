@@ -98,17 +98,21 @@ internal class DesktopQueueTransitions(
     fun beforeSeek(targetMs: Long): Boolean {
         val positionMs = player.currentPosition.value
         if (isCrossfading) {
-            if (mixing && targetMs > positionMs) {
-                finishMixState.value = true
-                player.finishAutomix(AUTOMIX_FINISH_MS)
-                return true
-            }
+            if (targetMs > positionMs && finishMix()) return true
             cancel()
             return false
         }
         // The next song stays prepared through a seek forward, so its mix still follows, late if need be.
         if (targetMs < positionMs) cancel()
         return false
+    }
+
+    /** Ends the AutoMix under way within a moment, moving on to the song coming in. False when no mix is running. */
+    fun finishMix(): Boolean {
+        if (!isCrossfading || !mixing) return false
+        finishMixState.value = true
+        player.finishAutomix(AUTOMIX_FINISH_MS)
+        return true
     }
 
     fun failedOutgoingTrack(
@@ -168,6 +172,8 @@ internal class DesktopQueueTransitions(
             preloadJob = null
             val previousSongId = player.currentSong.value?.id
             player.setNextVolume(100f)
+            // A song prepared for an AutoMix that did not happen plays at its own tempo.
+            player.setNextTempo(1f)
             if (
                 player.swapToNext(
                     token,

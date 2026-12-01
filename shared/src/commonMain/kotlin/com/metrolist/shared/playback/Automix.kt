@@ -79,7 +79,6 @@ private const val MAX_CUT_MS = 8_000L
 private const val MIN_LATE_MIX_BEATS = 4
 private const val MIN_LATE_BLEND_MS = 1_000L
 private const val MAX_LISTEN_STEP_MS = 3_000L
-private const val SEEK_LISTEN_MS = 1_000L
 private const val CACHED_HEADS = 4
 private const val LOW_CUT_HZ = 220f
 private const val LOW_CUT_OFF_HZ = 20f
@@ -164,7 +163,7 @@ class AutomixMemory {
     private var listenInstanceId = 0L
     private var listenPositionMs = 0L
     private var listenedMs = 0L
-    private var sinceSeekMs: Long? = null
+    private var seeked = false
     private var tail: Pair<Long, AutomixSection?>? = null
     private val heads = LinkedHashMap<String, AutomixSection>()
 
@@ -178,24 +177,21 @@ class AutomixMemory {
         if (instanceId != listenInstanceId) {
             listenInstanceId = instanceId
             listenedMs = 0L
-            sinceSeekMs = null
+            seeked = false
         } else if (playing && stepMs in 1L..MAX_LISTEN_STEP_MS) {
             listenedMs += stepMs
-            sinceSeekMs = sinceSeekMs?.plus(stepMs)
         } else if (abs(stepMs) > MAX_LISTEN_STEP_MS) {
-            sinceSeekMs = 0L
+            seeked = true
         }
         listenPositionMs = positionMs
     }
 
     /**
-     * True once the song has played for a few seconds, or for one second after a seek: seeking within a song shows it
-     * is being listened to rather than skipped, and a seek towards its end leaves little time to read it.
+     * True once the song has played for a few seconds, or as soon as it is seeked: seeking within a song shows it is
+     * being listened to rather than skipped, and a seek towards its end leaves no time to wait.
      */
     fun hasListened(instanceId: Long): Boolean =
-        synchronized(lock) {
-            listenInstanceId == instanceId && (listenedMs >= AUTOMIX_LISTEN_MS || (sinceSeekMs ?: 0L) >= SEEK_LISTEN_MS)
-        }
+        synchronized(lock) { listenInstanceId == instanceId && (listenedMs >= AUTOMIX_LISTEN_MS || seeked) }
 
     /** The end of the playing song, read with [read] once per playback. Blocks while reading. */
     fun tail(
