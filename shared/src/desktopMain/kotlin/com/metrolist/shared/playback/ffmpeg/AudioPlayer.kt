@@ -260,6 +260,10 @@ class AudioPlayer(
         renderer?.setOutputFade(fade)
     }
 
+    internal fun finishOutputFade(withinMs: Long) {
+        renderer?.finishOutputFade(withinMs)
+    }
+
     private fun createRenderer(decoder: AudioDecoder): AudioRenderer =
         rendererFactory(decoder.sampleRate, decoder.audioChannels).also {
             synchronized(preparationLock) {

@@ -1184,6 +1184,7 @@ class ExoPlaybackPlayer(
         source: PlaybackSeekSource,
     ) {
         if (currentSong.value?.isLive == true) return
+        if (finishTransitionForSeek?.invoke(position.coerceAtLeast(0L)) == true) return
         onPlaybackCommand()
         if (nextStarted) cancelNextInternal()
         val target = position.coerceAtLeast(0L)
@@ -1508,6 +1509,7 @@ class ExoPlaybackPlayer(
     override var onPreloadedPlaybackCommitted: ((SongItem, PlaybackResource) -> Unit)? = null
     override var consumePreloadedNext: (() -> Boolean)? = null
     override var startPreloadedNextAtEof: ((Long) -> Unit)? = null
+    override var finishTransitionForSeek: ((Long) -> Boolean)? = null
 
     override fun skipToNext(resumePlayback: Boolean) {
         advanceWithPreloadedNext(
@@ -2190,6 +2192,14 @@ class ExoPlaybackPlayer(
         isActive: () -> Boolean,
     ): AutomixSection? = AutomixSectionScanner.scan(context, resource, fromMs, lengthMs, isActive)
 
+    override fun setAutomixLowCut(
+        currentHz: Float,
+        nextHz: Float,
+    ) {
+        silenceSupport[exo]?.automix?.lowCutHz = currentHz
+        nextPlayer?.let { silenceSupport[it]?.automix?.lowCutHz = nextHz }
+    }
+
     override fun setCrossfadeVolumes(
         outgoingLevel: Float,
         incomingLevel: Float,
@@ -2402,6 +2412,7 @@ class ExoPlaybackPlayer(
         )
         if (!preserveTransitionGain) transitionGain = 1f
         nextTransitionGain = 0f
+        silenceSupport[exo]?.automix?.lowCutHz = 0f
         if (isPlayingPreload) restoreCurrentPlaylistItem(restorePositionMs)
         applyPlaybackGains()
     }

@@ -4525,11 +4525,11 @@ object PlayerState {
             scope.launch { seekCastTo(positionMs) }
             return
         }
-        cancelCrossfadeForManualAction()
         invalidatePersistedRestore()
         val dur = player.duration.value
         val targetMs = if (dur > 0) positionMs.coerceIn(0, dur) else positionMs.coerceAtLeast(0)
         pendingResumePosition?.let {
+            cancelCrossfadeForManualAction()
             pendingResumePosition = it.first to targetMs
             playbackPosition.value = targetMs
             mediaPositionDiscontinuities.tryEmit(targetMs)
@@ -4537,6 +4537,7 @@ object PlayerState {
             persistPlaybackState()
             return
         }
+        if (transitions.beforeSeek(targetMs)) return
         player.seekTo(targetMs)
         video.seekTo(targetMs)
         persistPlaybackState()
@@ -4567,7 +4568,6 @@ object PlayerState {
             scope.launch { seekCastTo(targetMs) }
             return
         }
-        cancelCrossfadeForManualAction()
         invalidatePersistedRestore()
         val dur = player.duration.value
         if (dur > 0) {

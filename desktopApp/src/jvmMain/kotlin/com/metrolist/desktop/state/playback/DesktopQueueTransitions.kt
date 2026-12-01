@@ -3,6 +3,7 @@ package com.metrolist.desktop.state.playback
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.playback.AUTOMIX_COMMIT_LEAD_MS
+import com.metrolist.shared.playback.AUTOMIX_FINISH_MS
 import com.metrolist.shared.playback.AUTOMIX_PREPARE_LEAD_MS
 import com.metrolist.shared.playback.AutomixMemory
 import com.metrolist.shared.playback.AutomixPlan
@@ -10,6 +11,8 @@ import com.metrolist.shared.playback.MusicPlayer
 import com.metrolist.shared.playback.MusicQueue
 import com.metrolist.shared.playback.automixRecoveryTempo
 import com.metrolist.shared.playback.fallbackAutomixPlan
+import com.metrolist.shared.playback.logAutomixLateStart
+import com.metrolist.shared.playback.logAutomixPlan
 import com.metrolist.shared.playback.planAutomix
 import com.metrolist.shared.playback.playbackCrossfadeGains
 import com.metrolist.shared.settings.Settings
@@ -59,6 +62,8 @@ internal class DesktopQueueTransitions(
     private var preloadInstanceId = 0L
     private var retiredPlaybackInstanceId: Long? = null
     private val automixMemory = AutomixMemory()
+    private var mixing = false
+    private val finishMixState = MutableStateFlow(false)
 
     fun trackListening(
         positionMs: Long,
@@ -84,6 +89,26 @@ internal class DesktopQueueTransitions(
         player.cancelNext()
         resetCrossfade()
         pendingEof = false
+    }
+
+    /**
+     * Readies the transition for a seek in the playing song to [targetMs]. Returns true when the seek ends the AutoMix
+     * under way instead: seeking forward during a mix moves on to the song coming in.
+     */
+    fun beforeSeek(targetMs: Long): Boolean {
+        val positionMs = player.currentPosition.value
+        if (isCrossfading) {
+            if (mixing && targetMs > positionMs) {
+                finishMixState.value = true
+                player.finishAutomix(AUTOMIX_FINISH_MS)
+                return true
+            }
+            cancel()
+            return false
+        }
+        // The next song stays prepared through a seek forward, so its mix still follows, late if need be.
+        if (targetMs < positionMs) cancel()
+        return false
     }
 
     fun failedOutgoingTrack(
@@ -265,11 +290,15 @@ internal class DesktopQueueTransitions(
                 tail to if (isActive()) automixMemory.head(resource.videoId) { player.analyzeAutomixHead(resource, isActive) } else null
             }
         if (!isActive()) return null
-        return if (outgoing != null && incoming != null) {
-            planAutomix(outgoing, incoming, player.automixBodyDb())
-        } else {
-            fallbackAutomixPlan(outgoing, player.duration.value)
-        }
+        val bodyDb = player.automixBodyDb()
+        val plan =
+            if (outgoing != null && incoming != null) {
+                planAutomix(outgoing, incoming, bodyDb)
+            } else {
+                fallbackAutomixPlan(outgoing, player.duration.value, bodyDb)
+            }
+        logAutomixPlan(plan, outgoing, incoming, bodyDb, resource.videoId)
+        return plan
     }
 
     private suspend fun automix(
@@ -289,26 +318,32 @@ internal class DesktopQueueTransitions(
             return
         }
         val plan = plannedMix.startingNoEarlierThan(player.currentPosition.value + AUTOMIX_COMMIT_LEAD_MS / 2)
+        logAutomixLateStart(plannedMix, plan, resource.videoId)
         if (plan == null) {
-            // Too little is left to mix in step, so the prepared song follows at the end at its own tempo.
+            // Too little is left to mix, so the prepared song follows at the end at its own tempo.
             player.setNextTempo(1f)
             player.setCrossfadeSampling(null)
             return
         }
+        if (plan.incomingTempo != plannedMix.incomingTempo) player.setNextTempo(plan.incomingTempo)
         originalSong = player.currentSong.value
         originalResource = player.currentPlaybackResource.value
         originalInstanceId = player.currentPlaybackInstanceId
         isCrossfading = true
         player.isCrossfading = true
+        finishMixState.value = false
         video.stopVideo()
         if (!player.scheduleAutomixStart(token, plan.startAtMs, plan.incomingStartMs, plan.lengthMs)) {
             abortCrossfade()
             return
         }
-        combine(player.currentPosition, player.playbackStateChanges, pendingEofState) { position, _, eof ->
-            eof || position >= plan.endAtMs || player.nextPlayerFailed || !player.isPreloadedNextActive(token) ||
+        mixing = true
+        combine(player.currentPosition, player.playbackStateChanges, pendingEofState, finishMixState) { position, _, eof, finish ->
+            finish || eof || position >= plan.endAtMs || player.nextPlayerFailed || !player.isPreloadedNextActive(token) ||
                 !allowed() || !hasCurrentTarget()
         }.first { it }
+        // A seek forward sped the fades up, and they run out before the incoming song takes over.
+        if (finishMixState.value) delay(AUTOMIX_FINISH_MS)
         if (!allowed() || !hasCurrentTarget() || !player.isPreloadedNextActive(token) || player.nextPlayerFailed) {
             abortCrossfade()
             return
@@ -337,6 +372,8 @@ internal class DesktopQueueTransitions(
         player.setCrossfadeSampling(null)
         isCrossfading = false
         player.isCrossfading = false
+        mixing = false
+        finishMixState.value = false
         originalSong = null
         originalResource = null
         originalInstanceId = 0L
@@ -446,6 +483,8 @@ internal class DesktopQueueTransitions(
     private fun resetCrossfade() {
         isCrossfading = false
         player.isCrossfading = false
+        mixing = false
+        finishMixState.value = false
         player.clearAutomixOutput()
         player.setCrossfadeSampling(null)
         crossfadeJob = null
