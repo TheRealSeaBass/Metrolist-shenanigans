@@ -1435,6 +1435,17 @@ class MusicPlayer(
             true
         }
 
+    /**
+     * Ends the running AutoMix within [withinMs]: both fades run to their end from where they are, and a next track
+     * still held back for its start comes in now.
+     */
+    fun finishAutomix(withinMs: Long) {
+        synchronized(playerLock) {
+            audioPlayer.finishOutputFade(withinMs)
+            nextPlayer?.finishOutputFade(withinMs)
+        }
+    }
+
     fun clearAutomixOutput() {
         synchronized(playerLock) {
             audioPlayer.setOutputFade(null)

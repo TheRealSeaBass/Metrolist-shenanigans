@@ -187,6 +187,12 @@ interface AndroidPlaybackPlayer {
     var consumePreloadedNext: (() -> Boolean)?
     var startPreloadedNextAtEof: ((Long) -> Unit)?
 
+    /**
+     * Asked before the current song moves forward to the given position, by a seek or, with [Long.MAX_VALUE], by Next.
+     * True when that ends a running AutoMix instead.
+     */
+    var finishTransitionAt: ((Long) -> Boolean)?
+
     fun skipToNext(resumePlayback: Boolean = wantsPlayback)
 
     fun skipToPrevious(resumePlayback: Boolean = wantsPlayback)
@@ -304,6 +310,12 @@ interface AndroidPlaybackPlayer {
 
     /** While AutoMix is committed to the prepared next song, queue edits keep it next. */
     fun setNextCommitted(committed: Boolean) = Unit
+
+    /** Cutoffs of AutoMix's bass handover on the current and the next song; 0 plays a song unfiltered. */
+    fun setAutomixLowCut(
+        currentHz: Float,
+        nextHz: Float,
+    ) = Unit
 
     fun invalidateActiveStreamForNetworkChange()
 

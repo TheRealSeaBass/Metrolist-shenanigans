@@ -1,5 +1,7 @@
 package com.metrolist.shared.playback.ffmpeg
 
+import com.metrolist.shared.playback.AutomixLowCutFilter
+import com.metrolist.shared.playback.automixLowCutHz
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import java.util.concurrent.TimeUnit
@@ -31,19 +33,39 @@ internal interface MixedLine {
     fun holdUntil(mixerFrame: Long?)
 
     fun setFade(fade: MixerFade?)
+
+    /** Runs the current fade to its end within [withinMs] from where it is now, and stops holding this line back. */
+    fun finishFade(withinMs: Long)
 }
 
-/** An equal-power fade in or out over [frames] output frames starting at output frame [startFrame]. */
+/**
+ * An equal-power AutoMix fade in or out over [frames] output frames starting at output frame [startFrame], during
+ * which the bass passes from the line fading out to the one fading in.
+ */
 internal data class MixerFade(
     val startFrame: Long,
     val frames: Long,
     val fadeIn: Boolean,
+    /** How far the fade is at [startFrame]; above 0 when a fade under way is sped up. */
+    val fromProgress: Float = 0f,
 ) {
-    fun gain(frame: Long): Float {
-        val progress = if (frames <= 0L) 1f else ((frame - startFrame).toFloat() / frames).coerceIn(0f, 1f)
+    fun progress(frame: Long): Float {
+        val part = if (frames <= 0L) 1f else ((frame - startFrame).toFloat() / frames).coerceIn(0f, 1f)
+        return fromProgress + (1f - fromProgress) * part
+    }
+
+    fun gain(frame: Long): Float = gainAt(progress(frame))
+
+    fun gainAt(progress: Float): Float {
         val angle = progress * PI.toFloat() / 2f
         return if (fadeIn) sin(angle) else cos(angle)
     }
+
+    /** This fade, run from where it is at output frame [frame] to its end over [frames]. */
+    fun finishing(
+        frame: Long,
+        frames: Long,
+    ): MixerFade = MixerFade(frame, frames, fadeIn, progress(frame))
 }
 
 class AudioOutputMixer internal constructor(
@@ -384,6 +406,7 @@ class AudioOutputMixer internal constructor(
         var lastMixedFrames = 0
         var heldUntil: Long? = null
         private var fade: MixerFade? = null
+        private var lowCut: AutomixLowCutFilter? = null
 
         val bufferedFrames: Int get() = bufferedBytes / frameSize
 
@@ -408,14 +431,24 @@ class AudioOutputMixer internal constructor(
             val from = appliedGain
             val to = targetGain
             val fade = fade
+            val filter =
+                fade?.let {
+                    lowCut?.takeIf { it.sampleRate == sampleRate } ?: AutomixLowCutFilter(sampleRate, channels).also { lowCut = it }
+                }
             var index = offset * channels
             for (frame in 0 until frames) {
                 val ramp = if (from == to) to else from + (to - from) * (frame + 1) / frames
-                val gain = if (fade == null) ramp else ramp * fade.gain(firstMixerFrame + frame)
+                var gain = ramp
+                if (fade != null) {
+                    val progress = fade.progress(firstMixerFrame + frame)
+                    if (frame % LOW_CUT_UPDATE_FRAMES == 0) filter?.setCutoff(automixLowCutHz(progress, fade.fadeIn))
+                    gain = ramp * fade.gainAt(progress)
+                }
                 for (channel in 0 until channels) {
                     val low = ring[readIndex].toInt() and 0xFF
                     val high = ring[readIndex + 1].toInt()
-                    val sample = ((high shl 8) or low).toFloat()
+                    val raw = ((high shl 8) or low).toFloat()
+                    val sample = filter?.process(raw, channel) ?: raw
                     target[index++] += if (gain == 1f) sample else sample * gain
                     readIndex += 2
                     if (readIndex == capacity) readIndex = 0
@@ -438,7 +471,18 @@ class AudioOutputMixer internal constructor(
         }
 
         override fun setFade(fade: MixerFade?) {
-            lock.withLock { this.fade = fade }
+            lock.withLock {
+                this.fade = fade
+                if (fade == null) lowCut?.setCutoff(0f)
+            }
+        }
+
+        override fun finishFade(withinMs: Long) {
+            lock.withLock {
+                fade = fade?.finishing(writtenFrames, withinMs * sampleRate / 1_000L)
+                heldUntil = null
+                wake.signalAll()
+            }
         }
 
         private fun freeBytesLocked(): Int = (capacity - bufferedBytes - inFlightFramesLocked(this).toInt() * frameSize).coerceAtLeast(0)
@@ -563,6 +607,7 @@ class AudioOutputMixer internal constructor(
 
     companion object {
         private const val MIN_GAIN_DB = -80f
+        private const val LOW_CUT_UPDATE_FRAMES = 32
         private const val FULL_SCALE = 32_767f
         private const val LIMITER_KNEE = FULL_SCALE * 0.89f
         private const val LIMITER_RANGE = FULL_SCALE - LIMITER_KNEE

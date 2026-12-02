@@ -127,6 +127,10 @@ class AudioRenderer internal constructor(
         synchronized(safeLock) { (line as? MixedLine)?.setFade(fade) }
     }
 
+    internal fun finishOutputFade(withinMs: Long) {
+        synchronized(safeLock) { (line as? MixedLine)?.finishFade(withinMs) }
+    }
+
     fun isLongSilence(): Boolean =
         synchronized(safeLock) {
             val (enabled, instant) = silenceSettings()

@@ -1,19 +1,24 @@
 package com.metrolist.shared.playback
 
+import com.metrolist.shared.youtube.playback.PlaybackEventKind
+import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.log2
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 /** How much of the end of the outgoing song AutoMix reads, enough for a 32-beat mix at slow tempos. */
 const val AUTOMIX_TAIL_SCAN_MS = 30_000L
@@ -36,6 +41,9 @@ const val AUTOMIX_COMMIT_LEAD_MS = 1_500L
 /** After a beat-matched mix, the incoming song returns to its own tempo over this long. */
 const val AUTOMIX_TEMPO_RECOVERY_MS = 8_000L
 
+/** Seeking forward during a mix ends it this quickly, moving on to the song coming in. */
+const val AUTOMIX_FINISH_MS = 400L
+
 private const val BLOCK_MS = 100L
 private const val ABSOLUTE_GATE_DB = -60f
 private const val RELATIVE_GATE_DB = 10f
@@ -43,6 +51,7 @@ private const val HISTOGRAM_BINS = 60
 private const val MIN_BODY_BLOCKS = 100
 private const val SILENCE_DB = -55f
 private const val LOUD_DROP_DB = 9f
+private const val OUTRO_DROP_DB = 6f
 private const val LOUD_WINDOW_BLOCKS = 10
 private const val FULL_SCALE_SQUARED = 32_768.0 * 32_768.0
 private const val FRAME_SIZE = 1_024
@@ -62,12 +71,20 @@ private const val MAX_MIX_MS = 20_000.0
 private const val SHORT_MIX_BEATS = 8
 private const val MIX_BEATS = 16
 private const val LONG_MIX_BEATS = 32
-private const val MIN_BLEND_MS = 2_000L
-private const val MAX_BLEND_MS = 10_000L
+private const val PHRASE_BEATS = 8
+private const val MAX_CUT_BEATS = 16
+private const val MIN_BLEND_MS = 4_000L
+private const val MAX_BLEND_MS = 12_000L
+private const val MAX_CUT_MS = 8_000L
 private const val MIN_LATE_MIX_BEATS = 4
 private const val MIN_LATE_BLEND_MS = 1_000L
-private const val MAX_LISTEN_STEP_MS = 2_000L
+private const val MAX_LISTEN_STEP_MS = 3_000L
 private const val CACHED_HEADS = 4
+private const val LOW_CUT_HZ = 220f
+private const val LOW_CUT_OFF_HZ = 20f
+private const val INCOMING_BASS_FROM = 0.4f
+private const val OUTGOING_BASS_FROM = 0.45f
+private const val BASS_SWAP_SPAN = 0.15f
 private const val PHASE_TOLERANCE_MS = 5.0
 private const val PHASE_CORRECTION_MS = 1_000.0
 private const val MAX_PHASE_NUDGE = 0.03
@@ -146,6 +163,7 @@ class AutomixMemory {
     private var listenInstanceId = 0L
     private var listenPositionMs = 0L
     private var listenedMs = 0L
+    private var seeked = false
     private var tail: Pair<Long, AutomixSection?>? = null
     private val heads = LinkedHashMap<String, AutomixSection>()
 
@@ -155,16 +173,25 @@ class AutomixMemory {
         positionMs: Long,
         playing: Boolean,
     ) = synchronized(lock) {
+        val stepMs = positionMs - listenPositionMs
         if (instanceId != listenInstanceId) {
             listenInstanceId = instanceId
             listenedMs = 0L
-        } else if (playing && positionMs - listenPositionMs in 1L..MAX_LISTEN_STEP_MS) {
-            listenedMs += positionMs - listenPositionMs
+            seeked = false
+        } else if (playing && stepMs in 1L..MAX_LISTEN_STEP_MS) {
+            listenedMs += stepMs
+        } else if (abs(stepMs) > MAX_LISTEN_STEP_MS) {
+            seeked = true
         }
         listenPositionMs = positionMs
     }
 
-    fun hasListened(instanceId: Long): Boolean = synchronized(lock) { listenInstanceId == instanceId && listenedMs >= AUTOMIX_LISTEN_MS }
+    /**
+     * True once the song has played for a few seconds, or as soon as it is seeked: seeking within a song shows it is
+     * being listened to rather than skipped, and a seek towards its end leaves no time to wait.
+     */
+    fun hasListened(instanceId: Long): Boolean =
+        synchronized(lock) { listenInstanceId == instanceId && (listenedMs >= AUTOMIX_LISTEN_MS || seeked) }
 
     /** The end of the playing song, read with [read] once per playback. Blocks while reading. */
     fun tail(
@@ -229,11 +256,14 @@ class AutomixSection(
             return if (last < 0) startMs else startMs + (last + 1) * BLOCK_MS
         }
 
-    /** End of the last second that plays within 9 dB of [referenceDb], or of the loudest second when unknown. */
-    fun loudEndMs(referenceDb: Float?): Long {
+    /**
+     * Where the outro starts: the end of the last second that plays within 6 dB of [referenceDb], or of the loudest
+     * second when unknown. A fade-out has dropped that far within its first seconds, while a quiet verse has not.
+     */
+    fun outroStartMs(referenceDb: Float?): Long {
         val windows = windowLevels() ?: return audibleEndMs
         val reference = referenceDb ?: windows.max()
-        val last = windows.indexOfLast { it >= reference - LOUD_DROP_DB }
+        val last = windows.indexOfLast { it >= reference - OUTRO_DROP_DB }
         return if (last < 0) startMs else minOf(audibleEndMs, startMs + (last + LOUD_WINDOW_BLOCKS) * BLOCK_MS)
     }
 
@@ -474,30 +504,35 @@ data class AutomixPlan(
     val beatMatched: Boolean,
     /** The outgoing song's beats, so a mix that has to start late still starts on one. */
     val outgoingGrid: AutomixBeatGrid? = null,
+    /** Where the outgoing song's audio ends, which can be after the mix when a long outro is left out. */
+    val outgoingEndMs: Long = startAtMs + lengthMs,
 ) {
     val endAtMs: Long get() = startAtMs + lengthMs
 
     /**
-     * This plan, or a shorter one ending at the same point when it cannot start before [earliestMs]: the start moves
-     * to the next outgoing beat so the songs stay in step. Null when too little of the mix would be left.
+     * This plan, or a shorter mix when it cannot start before [earliestMs]: in step from the next outgoing beat while
+     * a few beats of it are left, otherwise a quick blend at the incoming song's own tempo, so a seek near the end
+     * still mixes. Null when too little of the song is left to mix at all.
      */
     fun startingNoEarlierThan(earliestMs: Long): AutomixPlan? {
         if (startAtMs >= earliestMs) return this
         val grid = outgoingGrid
-        val start =
-            if (beatMatched && grid != null) {
-                grid.beatAtOrAfter(earliestMs.toDouble()).roundToLong().takeIf { endAtMs - it >= MIN_LATE_MIX_BEATS * grid.periodMs }
-            } else {
-                earliestMs.takeIf { endAtMs - it >= MIN_LATE_BLEND_MS }
-            } ?: return null
-        return copy(startAtMs = start, lengthMs = endAtMs - start)
+        if (beatMatched && grid != null) {
+            val beat = grid.beatAtOrAfter(earliestMs.toDouble()).roundToLong()
+            if (endAtMs - beat >= MIN_LATE_MIX_BEATS * grid.periodMs) return copy(startAtMs = beat, lengthMs = endAtMs - beat)
+        }
+        val end = maxOf(endAtMs, minOf(outgoingEndMs, earliestMs + MIN_BLEND_MS))
+        if (end - earliestMs < MIN_LATE_BLEND_MS) return null
+        return copy(startAtMs = earliestMs, lengthMs = end - earliestMs, incomingTempo = 1f, beatMatched = false)
     }
 }
 
 /**
- * Plans a mix from the end of [outgoing] into the start of [incoming], the way a DJ would: beat-matched over 8, 16
- * or 32 beats when both songs keep a steady, compatible tempo, otherwise a short blend over the outgoing song's outro
- * and the incoming song's intro. Silence at the end of the outgoing song and the start of the incoming one is skipped.
+ * Plans a mix from the end of [outgoing] into the start of [incoming], the way a DJ would: over the outgoing song's
+ * outro and the incoming song's intro, beat-matched over 8, 16 or 32 beats when both songs keep a steady, compatible
+ * tempo, otherwise as a blend of 4 to 12 seconds. A long outro is mixed from its start, so the next song comes in as
+ * this one winds down, and a few seconds of it may be left out after the mix. Silence at the end of the outgoing song
+ * and the start of the incoming one is skipped.
  */
 fun planAutomix(
     outgoing: AutomixSection,
@@ -505,52 +540,67 @@ fun planAutomix(
     outgoingBodyDb: Float? = null,
 ): AutomixPlan {
     val outEnd = outgoing.audibleEndMs
-    val outLoudEnd = outgoing.loudEndMs(outgoingBodyDb)
+    val outroStart = outgoing.outroStartMs(outgoingBodyDb)
     val inStart = incoming.audibleStartMs
-    val inLoudStart = incoming.loudStartMs(null)
+    val intro = (incoming.loudStartMs(null) - inStart).coerceAtLeast(0L)
     val outGrid = outgoing.beatGrid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE }
     val inGrid = incoming.beatGrid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE }
-    if (outGrid != null && inGrid != null) {
-        val match = automixTempoMatch(outGrid.bpm, inGrid.bpm)
-        if (match != null) {
-            val beat = outGrid.periodMs
-            val mixEnd = outGrid.beatAtOrBefore(outEnd.toDouble())
-            val earliest = maxOf(outgoing.startMs + beat, mixEnd - MAX_MIX_MS)
-            val outroBeats = (mixEnd - minOf(outLoudEnd.toDouble(), mixEnd)) / beat
-            val introBeats = (inLoudStart - inStart).coerceAtLeast(0L) / inGrid.periodMs
-            var beats = if (outroBeats >= 24 || introBeats >= 24) LONG_MIX_BEATS else MIX_BEATS
-            while (beats > SHORT_MIX_BEATS && mixEnd - beats * beat < earliest) beats /= 2
-            val mixStart = mixEnd - beats * beat
-            if (mixStart >= earliest) {
-                val entryGrid = AutomixBeatGrid(inGrid.firstBeatMs, inGrid.periodMs * match.incomingBeatsPerOutgoingBeat, inGrid.confidence)
-                val entry = entryGrid.beatAtOrAfter(inStart - entryGrid.periodMs * 0.25).coerceAtLeast(0.0)
-                val start = mixStart.roundToLong()
-                return AutomixPlan(
-                    start,
-                    mixEnd.roundToLong() - start,
-                    entry.roundToLong(),
-                    match.tempo,
-                    beatMatched = true,
-                    outgoingGrid = outGrid,
-                )
-            }
+    val match = if (outGrid != null && inGrid != null) automixTempoMatch(outGrid.bpm, inGrid.bpm) else null
+    if (outGrid != null && inGrid != null && match != null) {
+        val beat = outGrid.periodMs
+        val lastBeat = outGrid.beatAtOrBefore(outEnd.toDouble())
+        val available = floor((lastBeat - outgoing.startMs) / beat).toInt() - 1
+        val outroBeats = (lastBeat - minOf(outroStart.toDouble(), lastBeat)) / beat
+        val introBeats = intro / inGrid.periodMs
+        var beats = if (outroBeats >= 24 || introBeats >= 24) LONG_MIX_BEATS else MIX_BEATS
+        while (beats > SHORT_MIX_BEATS && (beats > available || beats * beat > MAX_MIX_MS)) beats /= 2
+        if (beats <= available && beats * beat <= MAX_MIX_MS) {
+            // The mix starts a whole number of phrases before the last beat: where a long outro starts, else so it ends there.
+            val outroPhrases = ceil(outroBeats / PHRASE_BEATS).toInt() * PHRASE_BEATS
+            val span = minOf(maxOf(beats, outroPhrases), beats + MAX_CUT_BEATS, available / PHRASE_BEATS * PHRASE_BEATS)
+            val start = lastBeat - span * beat
+            val entryGrid = AutomixBeatGrid(inGrid.firstBeatMs, inGrid.periodMs * match.incomingBeatsPerOutgoingBeat, inGrid.confidence)
+            val entry = entryGrid.beatAtOrAfter(inStart - entryGrid.periodMs * 0.25).coerceAtLeast(0.0)
+            val startMs = start.roundToLong()
+            return AutomixPlan(
+                startMs,
+                (start + beats * beat).roundToLong() - startMs,
+                entry.roundToLong(),
+                match.tempo,
+                beatMatched = true,
+                outgoingGrid = outGrid,
+                outgoingEndMs = outEnd,
+            )
         }
     }
-    val outro = (outEnd - outLoudEnd).coerceAtLeast(0L)
-    val intro = (inLoudStart - inStart).coerceAtLeast(0L)
-    val length = maxOf(outro, intro, MIN_BLEND_MS).coerceAtMost(MAX_BLEND_MS).coerceAtMost(outEnd - outgoing.startMs).coerceAtLeast(0L)
-    return AutomixPlan(outEnd - length, length, inStart, 1f, beatMatched = false)
+    return automixBlend(outgoing.startMs, outEnd, outroStart, intro, inStart)
 }
 
-/** A plan for when only the outgoing song could be read, or neither: a short blend that ends where its audio ends. */
+/** A plan for when only the outgoing song could be read, or neither: a blend over its outro, or its last seconds. */
 fun fallbackAutomixPlan(
     outgoing: AutomixSection?,
     outgoingDurationMs: Long,
+    outgoingBodyDb: Float? = null,
 ): AutomixPlan {
     val end = outgoing?.audibleEndMs ?: outgoingDurationMs
-    val loudEnd = outgoing?.loudEndMs(null) ?: end
-    val length = maxOf(end - loudEnd, MIN_BLEND_MS).coerceAtMost(MAX_BLEND_MS).coerceAtMost(end).coerceAtLeast(0L)
-    return AutomixPlan(end - length, length, 0L, 1f, beatMatched = false)
+    return automixBlend(outgoing?.startMs ?: 0L, end, outgoing?.outroStartMs(outgoingBodyDb) ?: end, 0L, 0L)
+}
+
+/**
+ * A blend as long as the longer of the outgoing song's outro and the incoming song's intro, within 4 to 12 seconds.
+ * It starts with a long outro and otherwise ends where the outgoing song's audio does, leaving out at most 8 seconds.
+ */
+private fun automixBlend(
+    sectionStartMs: Long,
+    endMs: Long,
+    outroStartMs: Long,
+    introMs: Long,
+    incomingStartMs: Long,
+): AutomixPlan {
+    val outro = (endMs - outroStartMs).coerceAtLeast(0L)
+    val length = maxOf(outro, introMs).coerceIn(MIN_BLEND_MS, MAX_BLEND_MS).coerceAtMost(endMs - sectionStartMs).coerceAtLeast(0L)
+    val start = minOf(outroStartMs, endMs - length).coerceAtLeast(endMs - length - MAX_CUT_MS).coerceAtLeast(sectionStartMs)
+    return AutomixPlan(start, length, incomingStartMs, 1f, beatMatched = false, outgoingEndMs = endMs)
 }
 
 data class AutomixTempoMatch(
@@ -574,6 +624,144 @@ fun automixGains(progress: Float): Pair<Float, Float> {
     val angle = progress.coerceIn(0f, 1f) * PI.toFloat() / 2f
     return cos(angle) to sin(angle)
 }
+
+/**
+ * Cutoff of the high-pass filter on the [incoming] or outgoing song [progress] through a mix, or 0 when it plays
+ * unfiltered. The incoming song comes in without its bass and takes the bass over around the middle of the mix, as
+ * DJs swap basslines, so two kick drums and basslines never play over each other.
+ */
+fun automixLowCutHz(
+    progress: Float,
+    incoming: Boolean,
+): Float {
+    val amount =
+        if (incoming) {
+            1f - (progress - INCOMING_BASS_FROM) / BASS_SWAP_SPAN
+        } else {
+            (progress - OUTGOING_BASS_FROM) / BASS_SWAP_SPAN
+        }.coerceIn(0f, 1f)
+    return if (amount <= 0f) 0f else LOW_CUT_OFF_HZ * (LOW_CUT_HZ / LOW_CUT_OFF_HZ).pow(amount)
+}
+
+/** A second-order high-pass filter on interleaved samples whose cutoff can move while it runs, for AutoMix. */
+class AutomixLowCutFilter(
+    val sampleRate: Int,
+    val channels: Int,
+) {
+    private val low = FloatArray(channels)
+    private val band = FloatArray(channels)
+    private var a1 = 0f
+    private var a2 = 0f
+    private var a3 = 0f
+
+    var cutoffHz = 0f
+        private set
+
+    /** Moves the cutoff; 0 turns the filter off and clears its state. */
+    fun setCutoff(hz: Float) {
+        if (hz == cutoffHz) return
+        cutoffHz = hz
+        if (hz <= 0f) {
+            low.fill(0f)
+            band.fill(0f)
+            return
+        }
+        val g = tan(PI * hz.coerceAtMost(sampleRate * 0.45f) / sampleRate).toFloat()
+        a1 = 1f / (1f + g * (g + BUTTERWORTH_DAMPING))
+        a2 = g * a1
+        a3 = g * a2
+    }
+
+    fun process(
+        sample: Float,
+        channel: Int,
+    ): Float {
+        if (cutoffHz <= 0f) return sample
+        // A state-variable filter, which stays stable while its cutoff sweeps.
+        val v3 = sample - low[channel]
+        val v1 = a1 * band[channel] + a2 * v3
+        val v2 = low[channel] + a2 * band[channel] + a3 * v3
+        band[channel] = flushDenormal(2f * v1 - band[channel])
+        low[channel] = flushDenormal(2f * v2 - low[channel])
+        return sample - BUTTERWORTH_DAMPING * v1 - v2
+    }
+
+    private fun flushDenormal(value: Float): Float = if (abs(value) < 1e-15f) 0f else value
+}
+
+private const val BUTTERWORTH_DAMPING = 1.4142135f
+
+/** Records in the playback event log how AutoMix plans to mix into the song [incomingVideoId], and why. */
+fun logAutomixPlan(
+    plan: AutomixPlan,
+    outgoing: AutomixSection?,
+    incoming: AutomixSection?,
+    outgoingBodyDb: Float?,
+    incomingVideoId: String?,
+) {
+    val outGrid = outgoing?.beatGrid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE }
+    val inGrid = incoming?.beatGrid?.takeIf { it.confidence >= MIN_BEAT_CONFIDENCE }
+    val message =
+        when {
+            outgoing == null -> "AutoMix could not read the end of the playing song, so it blends over its last seconds."
+            incoming == null -> "AutoMix could not read the start of the next song, so it blends over the outro."
+            plan.beatMatched -> "AutoMix mixes in step over ${beatsIn(plan)} beats."
+            outGrid == null -> "AutoMix blends: the end of the playing song has no steady beat."
+            inGrid == null -> "AutoMix blends: the start of the next song has no steady beat."
+            automixTempoMatch(outGrid.bpm, inGrid.bpm) == null -> "AutoMix blends: the tempos are too far apart to mix in step."
+            else -> "AutoMix blends: too little of the playing song was read to mix in step."
+        }
+    val details =
+        buildMap {
+            put("mixStartsAt", automixTimestamp(plan.startAtMs))
+            put("mixLength", automixTimestamp(plan.lengthMs))
+            put("nextSongStartsAt", automixTimestamp(plan.incomingStartMs))
+            outgoing?.let { put("outro", automixTimestamp((it.audibleEndMs - it.outroStartMs(outgoingBodyDb)).coerceAtLeast(0L))) }
+            incoming?.let { put("intro", automixTimestamp((it.loudStartMs(null) - it.audibleStartMs).coerceAtLeast(0L))) }
+            outgoing?.beatGrid?.let { put("playingSongBeat", automixBeatDetail(it)) }
+            incoming?.beatGrid?.let { put("nextSongBeat", automixBeatDetail(it)) }
+            if (plan.beatMatched) put("nextSongTempo", tenths(plan.incomingTempo * 100.0) + "%")
+            if (plan.endAtMs < plan.outgoingEndMs) put("leftOutOfOutro", automixTimestamp(plan.outgoingEndMs - plan.endAtMs))
+        }
+    PlaybackEventLog.info(PlaybackEventKind.PLAYER, message, videoId = incomingVideoId, details = details)
+}
+
+/** Records that a mix planned as [planned] started late, as [late], or not at all when [late] is null. */
+fun logAutomixLateStart(
+    planned: AutomixPlan,
+    late: AutomixPlan?,
+    incomingVideoId: String?,
+) {
+    if (late === planned) return
+    val message =
+        when {
+            late == null -> "AutoMix skipped: too little of the playing song was left, so the next song follows at its end."
+            late.beatMatched -> "AutoMix started late, in step over ${beatsIn(late)} beats."
+            else -> "AutoMix started late, as a quick blend."
+        }
+    val details =
+        buildMap {
+            put("plannedStart", automixTimestamp(planned.startAtMs))
+            late?.let {
+                put("mixStartsAt", automixTimestamp(it.startAtMs))
+                put("mixLength", automixTimestamp(it.lengthMs))
+            }
+        }
+    PlaybackEventLog.info(PlaybackEventKind.PLAYER, message, videoId = incomingVideoId, details = details)
+}
+
+private fun beatsIn(plan: AutomixPlan): Int = plan.outgoingGrid?.let { (plan.lengthMs / it.periodMs).roundToInt() } ?: 0
+
+private fun automixBeatDetail(grid: AutomixBeatGrid): String = "${tenths(grid.bpm)} BPM, confidence ${tenths(grid.confidence * 100.0)}%"
+
+private fun automixTimestamp(ms: Long): String {
+    val tenthsOfSecond = (ms.coerceAtLeast(0L) + 50L) / 100L
+    val seconds = tenthsOfSecond / 10L
+    val secondsText = (seconds % 60L).toString().padStart(2, '0')
+    return "${seconds / 60L}:$secondsText.${tenthsOfSecond % 10L}"
+}
+
+private fun tenths(value: Double): String = ((value * 10.0).roundToLong() / 10.0).toString()
 
 /**
  * Speed factor that pulls a song [errorMs] ahead of (positive) or behind (negative) the beat back into step over about
