@@ -42,6 +42,7 @@ jobs:
       - name: Check scripts and hooks
         run: |
           node --test .github/scripts/*.test.cjs
+          python3 scripts/ffmpeg/build.py check
           bash -n scripts/build_ios.sh
           python3 scripts/check_compose_resource_escapes.py
           python3 scripts/test_compose_resource_escapes.py
@@ -108,7 +109,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Without a cached FFmpeg build, the FFmpeg step compiles it from source first.
+    timeout-minutes: 120
     steps:
       - name: Free disk space
         shell: bash
@@ -119,6 +121,11 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+
+      - name: Prepare desktop FFmpeg
+        uses: ./.github/actions/desktop-ffmpeg
+        with:
+          platform: linux-x86_64
 
       - name: Prepare CI Gradle
         uses: ./.github/actions/prepare-ci-gradle
