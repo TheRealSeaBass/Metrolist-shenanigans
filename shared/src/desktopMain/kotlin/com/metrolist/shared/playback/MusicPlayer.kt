@@ -71,7 +71,7 @@ import kotlin.time.TimeSource
 class MusicPlayer(
     private val playbackCacheCapture: (PlaybackResource) -> DirectPlaybackCache.Capture? = { null },
     private val mediaHttpClient: OkHttpClient = directMediaHttpClient,
-    private val rendererFactory: (Int, Int) -> AudioRenderer = ::AudioRenderer,
+    private val rendererFactory: (Int, Int, Any?) -> AudioRenderer = ::AudioRenderer,
 ) {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val playbackReporters = linkedSetOf<YouTubePlaybackReporter>()
@@ -164,6 +164,9 @@ class MusicPlayer(
 
     @Volatile
     private var audioOutputEnabled = true
+
+    @Volatile
+    private var preferredDevice: Any? = null
 
     var videoFrameListener: ((Any) -> Unit)? = null
         @Suppress("UNCHECKED_CAST")
@@ -762,6 +765,7 @@ class MusicPlayer(
                     stoppedPlayback = currentPlaybackInstanceId.takeIf { it > 0L }?.let { it to old.getCurrentPosition() }
                 }
                 candidate.setAudioOutputEnabled(audioOutputEnabled)
+                candidate.setPreferredDevice(preferredDevice)
                 audioPlayer = candidate
                 _currentPlaybackResource.value = preparedResource
                 activeAudioIsLocal = preparedResource.clientName == "local"
@@ -1175,8 +1179,11 @@ class MusicPlayer(
     }
 
     fun setPreferredDevice(device: Any?) {
-        audioPlayer.setPreferredDevice(device)
-        nextPlayer?.setPreferredDevice(device)
+        synchronized(playerLock) {
+            preferredDevice = device
+            audioPlayer.setPreferredDevice(device)
+            nextPlayer?.setPreferredDevice(device)
+        }
     }
 
     fun getAudioSessionId(): Int = audioPlayer.getAudioSessionId()
@@ -1237,6 +1244,7 @@ class MusicPlayer(
                 previousPlaybackInstanceId = nextPlaybackInstanceId
 
                 preloadPlayer.setAudioOutputEnabled(audioOutputEnabled)
+                preloadPlayer.setPreferredDevice(preferredDevice)
                 nextTempo = tempo
                 preloadPlayer.setAutomixTempo(tempo)
                 nextPlayer = preloadPlayer
@@ -1483,6 +1491,7 @@ class MusicPlayer(
             previousReporter = playbackReporter
 
             next.setAudioOutputEnabled(audioOutputEnabled)
+            next.setPreferredDevice(preferredDevice)
             audioPlayer = next
             currentTrackTempo = nextTempo
             nextTempo = 1f
@@ -1910,6 +1919,7 @@ class MusicPlayer(
             it.setPlaybackSpeed(_playbackSpeed.value)
             it.setPlaybackPitch(_playbackPitch.value)
             it.setAudioOutputEnabled(audioOutputEnabled)
+            it.setPreferredDevice(preferredDevice)
         }
 
     private fun replacePrimaryPlayer(
