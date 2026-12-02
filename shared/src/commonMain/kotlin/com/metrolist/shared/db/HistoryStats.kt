@@ -147,7 +147,7 @@ private data class HistoryExclusionScope(
     val blocklist: String,
 )
 
-private suspend fun MusicDatabase.installHistoryExclusionInvalidation() {
+internal suspend fun MusicDatabase.installHistoryExclusionInvalidation() {
     useWriterConnection { connection ->
         val installed =
             connection.usePrepared(
@@ -157,16 +157,23 @@ private suspend fun MusicDatabase.installHistoryExclusionInvalidation() {
                 it.getLong(0) == 15L
             }
         if (installed) return@useWriterConnection
-        for (table in listOf("event", "history_snapshot", "song", "song_artist_map", "artist")) {
-            for (operation in listOf("INSERT", "UPDATE", "DELETE")) {
-                connection.usePrepared(
-                    "CREATE TRIGGER IF NOT EXISTS history_exclusion_${table}_$operation AFTER $operation ON $table " +
-                        "BEGIN DELETE FROM history_stat_exclusion WHERE kind = 'prepared'; END",
-                ) { it.step() }
-            }
+        for (sql in HISTORY_EXCLUSION_TRIGGERS.values) {
+            connection.usePrepared("CREATE TRIGGER IF NOT EXISTS" + sql.removePrefix("CREATE TRIGGER")) { it.step() }
         }
     }
 }
+
+// Values match SQLite's stored sqlite_master.sql text, so backup restore can accept exactly these triggers.
+internal val HISTORY_EXCLUSION_TRIGGERS: Map<String, String> =
+    listOf("event", "history_snapshot", "song", "song_artist_map", "artist")
+        .flatMap { table ->
+            listOf("INSERT", "UPDATE", "DELETE").map { operation ->
+                val name = "history_exclusion_${table}_$operation"
+                name to
+                    "CREATE TRIGGER $name AFTER $operation ON $table " +
+                    "BEGIN DELETE FROM history_stat_exclusion WHERE kind = 'prepared'; END"
+            }
+        }.toMap()
 
 private suspend fun <T> MusicDatabase.withHistoryStatExclusions(
     sinceMs: Long = Long.MIN_VALUE,
@@ -262,22 +269,6 @@ suspend fun MusicDatabase.historySongStatistics(
     untilMs: Long,
     catalogArtistIds: Boolean = false,
 ): List<HistoryStatGroup> = withHistoryStatExclusions(sinceMs, untilMs) { statGroups(sinceMs, untilMs, catalogArtistIds, songsOnly = true) }
-
-private suspend fun MusicDatabase.statCredits(
-    groups: List<HistoryStatGroup>,
-    catalogArtistIds: Boolean,
-): Map<String, List<String>> =
-    if (catalogArtistIds) {
-        groups
-            .filterNot { it.hasSnapshot }
-            .map { it.songId }
-            .distinct()
-            .chunked(500)
-            .flatMap { dao().historyArtistCredits(it) }
-            .groupBy({ it.songId }, { it.name })
-    } else {
-        emptyMap()
-    }
 
 private fun HistoryStatGroup.names(credits: Map<String, List<String>>): List<String> =
     (artistNamesJson?.let { Json.decodeFromString<List<String>>(it) } ?: credits[songId]?.takeUnless { hasSnapshot } ?: listOf(artists))

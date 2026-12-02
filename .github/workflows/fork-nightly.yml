@@ -130,7 +130,8 @@ jobs:
     name: Linux AppImage
     needs: version
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Without a cached FFmpeg build, the FFmpeg step compiles it from source first.
+    timeout-minutes: 120
     steps:
       - name: Free disk space
         shell: bash
@@ -142,6 +143,11 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+
+      - name: Prepare desktop FFmpeg
+        uses: ./.github/actions/desktop-ffmpeg
+        with:
+          platform: linux-x86_64
 
       - name: Prepare CI Gradle
         uses: ./.github/actions/prepare-ci-gradle

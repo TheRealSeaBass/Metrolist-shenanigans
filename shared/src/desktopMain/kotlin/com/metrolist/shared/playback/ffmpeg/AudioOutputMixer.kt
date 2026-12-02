@@ -7,14 +7,8 @@ import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import javax.sound.sampled.AudioFormat
-import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.Control
-import javax.sound.sampled.DataLine
 import javax.sound.sampled.FloatControl
-import javax.sound.sampled.Line
-import javax.sound.sampled.LineListener
 import javax.sound.sampled.LineUnavailableException
-import javax.sound.sampled.SourceDataLine
 import kotlin.concurrent.withLock
 import kotlin.math.PI
 import kotlin.math.abs
@@ -69,7 +63,7 @@ internal data class MixerFade(
 }
 
 class AudioOutputMixer internal constructor(
-    private val openLine: (AudioFormat, Int) -> SourceDataLine,
+    private val openOutput: (AudioFormat, Int, String?) -> AudioSink,
     val channels: Int = 2,
     private val idleCloseNanos: Long = TimeUnit.SECONDS.toNanos(60),
 ) {
@@ -83,12 +77,14 @@ class AudioOutputMixer internal constructor(
     private var lineBufferFrames = 0
     private var maxChunkFrames = 0
     private var minChunkFrames = 0
-    private var line: SourceDataLine? = null
+    private var line: AudioSink? = null
     private var lineStarted = false
+    private var preferredDevice: String? = null
     private var writtenFrames = 0L
     private var lineOpens = 0
     private var mixerThread: Thread? = null
     private var idleSinceNanos = 0L
+    private var fullSinceNanos = 0L
     private var mixBuffer = FloatArray(0)
     private var outputBuffer = ByteArray(0)
     private var released = false
@@ -103,21 +99,30 @@ class AudioOutputMixer internal constructor(
             sampleRate.takeIf { it > 0 } ?: nativeRate
         }
 
-    fun openVoice(
+    /**
+     * Opens a voice of the shared output on [device], or the system default when null. Moving the output to another
+     * device makes the open voices reopen there, replaying what they had not played yet.
+     */
+    internal fun openVoice(
         requested: AudioFormat,
         bufferSize: Int,
-    ): SourceDataLine =
+        device: String?,
+    ): AudioSink =
         lock.withLock {
             check(!released) { "Audio output was released" }
+            if (device != preferredDevice) {
+                preferredDevice = device
+                if (line is PipeWireAudioSink) dropLineLocked()
+            }
             if (line == null && voices.isEmpty() && isMixable(requested)) adoptLocked(requested.sampleRate.roundToInt())
             val current = format
             if (current == null || !requested.matches(current)) return@withLock null
             ensureLineLocked(current)
-            Voice(current, bufferSize / frameSize * frameSize + lineBufferFrames * frameSize).also {
+            Voice(bufferSize / frameSize * frameSize + lineBufferFrames * frameSize).also {
                 voices += it
                 ensureMixerThreadLocked()
             }
-        } ?: openLine(requested, bufferSize)
+        } ?: openOutput(requested, bufferSize, device)
 
     fun release() {
         lock.withLock {
@@ -149,7 +154,7 @@ class AudioOutputMixer internal constructor(
 
     private fun ensureLineLocked(current: AudioFormat) {
         if (line != null) return
-        val opened = openLine(current, lineBufferFrames * frameSize)
+        val opened = openOutput(current, lineBufferFrames * frameSize, preferredDevice)
         line = opened
         lineStarted = false
         lineOpens++
@@ -202,6 +207,7 @@ class AudioOutputMixer internal constructor(
         // A held voice still needs the output to advance to its start when nothing else is playing.
         if (bufferedFrames == 0) bufferedFrames = silenceUntilHold
         if (bufferedFrames == 0) {
+            fullSinceNanos = 0L
             if (voices.isNotEmpty()) {
                 wake.await()
                 return true
@@ -228,9 +234,17 @@ class AudioOutputMixer internal constructor(
         val wanted = minOf(bufferedFrames, maxChunkFrames)
         val minimum = minOf(wanted, minChunkFrames)
         if (space < minimum) {
+            val now = System.nanoTime()
+            if (fullSinceNanos == 0L || !lineStarted) {
+                fullSinceNanos = now
+            } else if (output is PipeWireAudioSink && now - fullSinceNanos >= OUTPUT_STALL_NANOS) {
+                loseLineLocked(LineUnavailableException("PipeWire stopped consuming audio"))
+                return true
+            }
             wake.await(((minimum - space) * 1_000L / sampleRate).coerceIn(1L, 10L), TimeUnit.MILLISECONDS)
             return true
         }
+        fullSinceNanos = 0L
         val frames = minOf(space, wanted)
         mixBuffer.fill(0f, 0, frames * channels)
         val contributors = ArrayList<Voice>(2)
@@ -318,6 +332,7 @@ class AudioOutputMixer internal constructor(
         if (!lineStarted && chunks.isNotEmpty()) {
             runCatching { output.start() }
             lineStarted = true
+            fullSinceNanos = 0L
         }
     }
 
@@ -332,12 +347,14 @@ class AudioOutputMixer internal constructor(
         val output = line ?: return
         line = null
         lineStarted = false
+        fullSinceNanos = 0L
         chunks.clear()
         runCatching {
             output.flush()
             output.stop()
-            output.close()
         }
+        // A PipeWire stream keeps its own thread until it is closed, so close it even when stopping it failed.
+        runCatching { output.close() }
     }
 
     private fun loseLineLocked(error: Exception) {
@@ -346,9 +363,15 @@ class AudioOutputMixer internal constructor(
             "Shared audio output failed; voices will reopen it.",
             details = mapOf("failureType" to (error::class.simpleName ?: "unknown")),
         )
+        (line as? PipeWireAudioSink)?.let { LinuxAudioOutput.fallBack(it.failure ?: error) }
+        dropLineLocked()
+    }
+
+    private fun dropLineLocked() {
         voices.forEach { it.lose() }
         voices.clear()
         closeLineLocked()
+        wake.signalAll()
     }
 
     private class Chunk(
@@ -387,12 +410,10 @@ class AudioOutputMixer internal constructor(
     }
 
     private inner class Voice(
-        private val voiceFormat: AudioFormat,
         private val capacity: Int,
-    ) : SourceDataLine,
+    ) : AudioSink,
         MixedLine {
         private val ring = ByteArray(capacity)
-        private val info = DataLine.Info(SourceDataLine::class.java, voiceFormat, capacity)
         private val gainControl = GainControl(this)
         private var readIndex = 0
         private var writeIndex = 0
@@ -488,17 +509,17 @@ class AudioOutputMixer internal constructor(
         private fun freeBytesLocked(): Int = (capacity - bufferedBytes - inFlightFramesLocked(this).toInt() * frameSize).coerceAtLeast(0)
 
         override fun write(
-            b: ByteArray,
-            off: Int,
-            len: Int,
+            data: ByteArray,
+            offset: Int,
+            length: Int,
         ): Int =
             lock.withLock {
                 if (!open) return@withLock 0
-                val count = minOf(len, freeBytesLocked()) / frameSize * frameSize
+                val count = minOf(length, freeBytesLocked()) / frameSize * frameSize
                 var copied = 0
                 while (copied < count) {
                     val run = minOf(count - copied, capacity - writeIndex)
-                    System.arraycopy(b, off + copied, ring, writeIndex, run)
+                    System.arraycopy(data, offset + copied, ring, writeIndex, run)
                     writeIndex = (writeIndex + run) % capacity
                     copied += run
                 }
@@ -509,7 +530,9 @@ class AudioOutputMixer internal constructor(
 
         override fun available(): Int = lock.withLock { if (open) freeBytesLocked() else 0 }
 
-        override fun getBufferSize(): Int = capacity
+        override val bufferSize get() = capacity
+
+        override val masterGainControl: FloatControl get() = gainControl
 
         override fun start() {
             lock.withLock {
@@ -539,14 +562,6 @@ class AudioOutputMixer internal constructor(
             }
         }
 
-        override fun drain() {
-            lock.withLock {
-                while (open && started && (bufferedBytes > 0 || inFlightFramesLocked(this) > 0L)) {
-                    wake.await(10, TimeUnit.MILLISECONDS)
-                }
-            }
-        }
-
         override fun close() {
             lock.withLock {
                 val wasOpen = open
@@ -566,52 +581,23 @@ class AudioOutputMixer internal constructor(
             }
         }
 
-        override fun open(
-            format: AudioFormat,
-            bufferSize: Int,
-        ) = Unit
+        override val isOpen get() = lock.withLock { open }
 
-        override fun open(format: AudioFormat) = Unit
+        override val isActive get() = lock.withLock { open && started }
 
-        override fun open() = Unit
+        override val isRunning get() = isActive
 
-        override fun isOpen(): Boolean = lock.withLock { open }
-
-        override fun isActive(): Boolean = lock.withLock { open && started }
-
-        override fun isRunning(): Boolean = lock.withLock { open && started }
-
-        override fun getFormat(): AudioFormat = voiceFormat
-
-        override fun getFramePosition(): Int = longFramePosition.toInt()
-
-        override fun getLongFramePosition(): Long = lock.withLock { (consumedFrames - inFlightFramesLocked(this)).coerceAtLeast(0L) }
-
-        override fun getMicrosecondPosition(): Long = longFramePosition * 1_000_000L / voiceFormat.sampleRate.roundToInt()
-
-        override fun getLevel(): Float = AudioSystem.NOT_SPECIFIED.toFloat()
-
-        override fun getLineInfo(): Line.Info = info
-
-        override fun getControls(): Array<Control> = arrayOf(gainControl)
-
-        override fun isControlSupported(control: Control.Type): Boolean = control == FloatControl.Type.MASTER_GAIN
-
-        override fun getControl(control: Control.Type): Control =
-            if (control == FloatControl.Type.MASTER_GAIN) gainControl else throw IllegalArgumentException(control.toString())
-
-        override fun addLineListener(listener: LineListener) = Unit
-
-        override fun removeLineListener(listener: LineListener) = Unit
+        override val longFramePosition get() = lock.withLock { (consumedFrames - inFlightFramesLocked(this)).coerceAtLeast(0L) }
     }
 
     companion object {
         private const val MIN_GAIN_DB = -80f
+        private val OUTPUT_STALL_NANOS = TimeUnit.SECONDS.toNanos(5)
         private const val LOW_CUT_UPDATE_FRAMES = 32
         private const val FULL_SCALE = 32_767f
         private const val LIMITER_KNEE = FULL_SCALE * 0.89f
         private const val LIMITER_RANGE = FULL_SCALE - LIMITER_KNEE
 
-        val shared: AudioOutputMixer by lazy { AudioOutputMixer(::openAudioLine) }
+        val shared: AudioOutputMixer by lazy { AudioOutputMixer(LinuxAudioOutput::open) }
     }
 }
