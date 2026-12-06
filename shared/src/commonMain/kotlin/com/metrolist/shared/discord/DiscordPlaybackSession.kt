@@ -18,6 +18,8 @@ internal data class DiscordPlaybackUpdate(
     val keepConnected: Boolean,
     val songId: String?,
     val activity: DiscordActivity?,
+    val isPlaying: Boolean = false,
+    val isLoading: Boolean = false,
 )
 
 internal suspend fun maintainDiscordPlaybackSession(

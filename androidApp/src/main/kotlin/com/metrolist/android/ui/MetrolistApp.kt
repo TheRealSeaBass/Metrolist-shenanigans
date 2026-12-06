@@ -10,10 +10,14 @@ import android.nfc.NfcAdapter
 import android.os.Build
 import android.provider.MediaStore
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.background
@@ -129,6 +133,7 @@ import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -1032,12 +1037,6 @@ fun MetrolistApp(
                             onNavigateToSwitchChannel = {
                                 navigator.navigate(Screen.SwitchChannel)
                             },
-                            onNavigateToHistory =
-                                if (navigationState.topLevelRoute == Screen.Library) {
-                                    { navigator.navigate(Screen.History) }
-                                } else {
-                                    null
-                                },
                             onNavigateToStatistics = { navigator.navigate(Screen.Statistics) },
                             onNavigateToIntegrations = { navigator.navigate(Screen.Integrations) },
                             onNavigateToSettings = { navigator.navigate(Screen.Settings) },
@@ -1513,15 +1512,29 @@ fun MetrolistApp(
                                         ),
                                 ) {
                                     PlaylistImportProgressCard()
+                                    var lastVisibleTopBarRoute by remember { mutableStateOf(navigationState.topLevelRoute) }
+                                    val displayedTopBarRoute =
+                                        if (shouldShowTopBar) navigationState.topLevelRoute else lastVisibleTopBarRoute
+                                    SideEffect {
+                                        if (shouldShowTopBar) {
+                                            lastVisibleTopBarRoute = navigationState.topLevelRoute
+                                        }
+                                    }
+                                    val topBarEffectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+                                    @Suppress("UnusedMaterial3ScaffoldPaddingParameter")
                                     Scaffold(
                                         containerColor = Color.Transparent,
                                         contentWindowInsets = WindowInsets(0),
                                         topBar = {
-                                            if (shouldShowTopBar) {
+                                            AnimatedVisibility(
+                                                visible = shouldShowTopBar,
+                                                enter = if (navigationMotion.enabled) fadeIn(topBarEffectsSpec) else EnterTransition.None,
+                                                exit = if (navigationMotion.enabled) fadeOut(topBarEffectsSpec) else ExitTransition.None,
+                                            ) {
                                                 val topBarTitle: @Composable () -> Unit = {
                                                     AppTitleWithUpdateWarning(
                                                         title =
-                                                            when (navigationState.topLevelRoute) {
+                                                            when (displayedTopBarRoute) {
                                                                 Screen.Home -> {
                                                                     stringResource(Res.string.home)
                                                                 }
@@ -1538,14 +1551,22 @@ fun MetrolistApp(
                                                                     ""
                                                                 }
                                                             },
-                                                        showWarning = hasPendingUpdate && navigationState.topLevelRoute == Screen.Home,
+                                                        // Offline the update cannot be fetched anyway, and the account badge still shows it.
+                                                        showWarning =
+                                                            hasPendingUpdate &&
+                                                                displayedTopBarRoute == Screen.Home &&
+                                                                playbackNetworkState.connected,
                                                     )
                                                 }
                                                 val topBarSubtitle: @Composable () -> Unit = {
-                                                    if (navigationState.topLevelRoute == Screen.Home &&
+                                                    if (displayedTopBarRoute == Screen.Home &&
                                                         !playbackNetworkState.connected
                                                     ) {
-                                                        Text(stringResource(Res.string.offline_mode))
+                                                        Text(
+                                                            stringResource(Res.string.offline_mode),
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
                                                     }
                                                 }
                                                 // The desktop rail already lists these destinations, so the app bar must not repeat them.
@@ -1558,7 +1579,9 @@ fun MetrolistApp(
                                                         emptyList()
                                                     }
                                                 val topBarActions: @Composable RowScope.() -> Unit = {
-                                                    if (navigationState.topLevelRoute == Screen.Home && Screen.History !in railScreens) {
+                                                    if (displayedTopBarRoute in setOf(Screen.Home, Screen.Library) &&
+                                                        Screen.History !in railScreens
+                                                    ) {
                                                         TopBarIconButton(
                                                             floating = useFloatingTopBar,
                                                             onClick = { navigator.navigate(Screen.History) },
@@ -1576,7 +1599,7 @@ fun MetrolistApp(
                                                             )
                                                         }
                                                     }
-                                                    if (navigationState.topLevelRoute == Screen.Library &&
+                                                    if (displayedTopBarRoute == Screen.Library &&
                                                         downloadRequests.any { it.state.isRunnable }
                                                     ) {
                                                         TopBarIconButton(
@@ -1669,11 +1692,12 @@ fun MetrolistApp(
                                         modifier =
                                             Modifier
                                                 .nestedScroll(topAppBarScrollBehavior.nestedScrollConnection),
-                                    ) { scaffoldPadding ->
+                                    ) { _ ->
+                                        // Top-level tabs apply tabContentTopPadding() directly; consuming scaffoldPadding strips
+                                        // status-bar insets from exiting detail screens during back transitions.
                                         Box(
                                             Modifier
                                                 .fillMaxSize()
-                                                .consumeWindowInsets(scaffoldPadding)
                                                 .consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
                                         ) {
                                             Box(
@@ -2251,15 +2275,19 @@ private fun AppTitleWithUpdateWarning(
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = title,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.titleLargeEmphasized,
         )
         if (showWarning) {
             Text(
                 text = stringResource(Res.string.updates_pending_parenthetical),
-                modifier = Modifier.padding(start = 8.dp),
+                modifier = Modifier.weight(1f, fill = false).padding(start = 8.dp),
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -2616,6 +2644,7 @@ fun getEntryProvider(
                 params = browse.params,
                 title = browse.title,
                 startVideo = browse.startVideo,
+                artistId = browse.artistId,
                 onBackClick = { navigator.goBack() },
                 onNavigateToAlbum = { albumId -> navigator.navigate(Screen.Album(albumId)) },
                 onNavigateToArtist = { artistId -> navigator.navigate(Screen.Artist(artistId)) },
@@ -2726,7 +2755,7 @@ fun getEntryProvider(
                     onNavigateToArtist = { artistId -> navigator.navigateFrom(artist, Screen.Artist(artistId)) },
                     onNavigateToPodcast = { podcastId -> navigator.navigateFrom(artist, Screen.Podcast(podcastId)) },
                     onNavigateToBrowse = { browseId, params, title ->
-                        navigator.navigateFrom(artist, Screen.Browse(browseId, params, title))
+                        navigator.navigateFrom(artist, Screen.Browse(browseId, params, title, artistId = artist.id))
                     },
                     onNavigateToAboutArtist = { item ->
                         navigator.navigateFrom(artist, Screen.AboutArtist(item.id, item.title, item))

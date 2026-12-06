@@ -3,6 +3,10 @@
 package com.metrolist.shared.discord
 
 import androidx.compose.runtime.snapshotFlow
+import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.app_name
+import com.metrolist.shared.generated.resources.discord_browsing
+import com.metrolist.shared.generated.resources.discord_paused_track
 import com.metrolist.shared.network.hasHttpTransportFailureInCauseChain
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.utils.Logger
@@ -17,6 +21,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -25,9 +30,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
+import org.jetbrains.compose.resources.getString
 import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 @Serializable
 data class DiscordUser(
@@ -73,7 +81,13 @@ object DiscordRpcManager {
     @Volatile private var pendingActivity: PendingActivity? = null
 
     @Volatile private var presenceGeneration = 0L
-    private val playbackActive = MutableStateFlow(false)
+    private val presenceActive = MutableStateFlow(false)
+    private val foreground = MutableStateFlow(false)
+
+    // Keep the pause time after expiry so refreshes cannot restore an expired track.
+    private val requestedActivity = MutableStateFlow<RequestedActivity?>(null)
+    private val activityRevision = MutableStateFlow(0L)
+    private var activityJob: Job? = null
 
     @Volatile private var gatewayRequested = false
     private var lifecycleJob: Job? = null
@@ -120,6 +134,11 @@ object DiscordRpcManager {
         val activity: ActivityPayload?,
     )
 
+    private data class RequestedActivity(
+        val playback: PendingActivity,
+        val pausedSince: TimeMark?,
+    )
+
     private val _settingsRevision = MutableStateFlow(0L)
     val settingsRevision = _settingsRevision.asStateFlow()
 
@@ -154,6 +173,7 @@ object DiscordRpcManager {
         initialized = true
         _connectionStatus.value = Status.Disconnected
         startEventCollection()
+        observeActivity()
 
         val settings = Settings.shared
         val restoringGeneration = accountGeneration.current()
@@ -171,7 +191,10 @@ object DiscordRpcManager {
                                 refreshBackoff.reset()
                             }
                         },
-                    active = combine(playbackActive, discordSettingsVisible) { playing, visible -> playing || visible },
+                    active =
+                        combine(presenceActive, discordSettingsVisible, foreground) { active, settingsVisible, foreground ->
+                            active || (settingsVisible && foreground)
+                        },
                     online = PlaybackNetworkStateStore.state.map { it.connected },
                 ).collect { allowed ->
                     gatewayRequested = allowed
@@ -311,13 +334,109 @@ object DiscordRpcManager {
         isPlaying: Boolean = true,
         status: PresenceStatus = PresenceStatus.Online,
         force: Boolean = false,
+        isLoading: Boolean = false,
     ): Boolean {
         if (shuttingDown || !Settings.shared.enableDiscordIntegration) return false
-        if (!isPlaying) return clear()
+        requestedActivity.update { previous ->
+            RequestedActivity(
+                playback = PendingActivity(activity, songId, isPlaying, status),
+                pausedSince =
+                    if (isPlaying || isLoading) {
+                        null
+                    } else {
+                        previous?.pausedSince?.takeIf { previous.playback.songId == songId } ?: TimeSource.Monotonic.markNow()
+                    },
+            )
+        }
+        if (force) activityRevision.update { it + 1L }
+        return initialized
+    }
+
+    fun setForeground(active: Boolean) {
+        foreground.value = active
+    }
+
+    private fun observeActivity() {
+        activityJob =
+            scope.launch {
+                var publishedRevision = activityRevision.value
+                combine(
+                    requestedActivity,
+                    foreground,
+                    snapshotFlow { Settings.shared.enableDiscordIntegration },
+                ) { requested, foreground, enabled -> Triple(requested, foreground, enabled) }
+                    .combine(activityRevision) { state, revision -> state to revision }
+                    .collectLatest { (state, revision) ->
+                        val (requested, foreground, enabled) = state
+                        val expiresAt = requested?.pausedSince?.plus(10.seconds)
+                        val remaining = expiresAt?.let { -it.elapsedNow() }
+                        if (!enabled || (!foreground && requested == null) || remaining?.isPositive() == false) {
+                            clearPublishedActivity()
+                            return@collectLatest
+                        }
+                        val playback = requested?.playback
+                        val activity =
+                            if (playback == null) {
+                                DiscordActivity(
+                                    activityType = ActivityType.Playing.code,
+                                    name = getString(Res.string.app_name),
+                                    state = getString(Res.string.discord_browsing),
+                                    details = null,
+                                    startTimestamp = 0L,
+                                    endTimestamp = null,
+                                    largeImage = null,
+                                    largeText = null,
+                                    smallImage = null,
+                                    smallText = null,
+                                    button1Label = null,
+                                    button1Url = null,
+                                    button2Label = null,
+                                    button2Url = null,
+                                )
+                            } else if (remaining != null) {
+                                playback.activity.copy(
+                                    details =
+                                        getString(
+                                            Res.string.discord_paused_track,
+                                            playback.activity.details?.takeIf { it.isNotBlank() } ?: playback.activity.name.orEmpty(),
+                                        ),
+                                    startTimestamp = 0L,
+                                    endTimestamp = null,
+                                )
+                            } else {
+                                playback.activity
+                            }
+                        val force = revision != publishedRevision
+                        publishedRevision = revision
+                        publishActivity(
+                            activity,
+                            playback?.songId,
+                            playback?.isPlaying == true,
+                            playback?.status ?: PresenceStatus.Online,
+                            force,
+                            expiresAt,
+                        )
+                        if (expiresAt != null) {
+                            delay(-expiresAt.elapsedNow())
+                            clearPublishedActivity()
+                        }
+                    }
+            }
+    }
+
+    private fun publishActivity(
+        activity: DiscordActivity,
+        songId: String?,
+        isPlaying: Boolean,
+        status: PresenceStatus,
+        force: Boolean = false,
+        expiresAt: TimeMark? = null,
+    ): Boolean {
+        if (shuttingDown || !Settings.shared.enableDiscordIntegration) return false
         val samePending =
             pendingActivity?.let { it.songId == songId && it.status == status && sameDiscordActivity(it.activity, activity) } == true
         pendingActivity = PendingActivity(activity, songId, isPlaying, status)
-        playbackActive.value = true
+        presenceActive.value = true
         if (!ready) return false
 
         currentActivityHadImages = !activity.largeImage.isNullOrEmpty() || !activity.smallImage.isNullOrEmpty()
@@ -342,10 +461,10 @@ object DiscordRpcManager {
         val allCached = (largeImageUrl == null || largeCached != null) && (smallImageUrl == null || smallCached != null)
 
         if (allCached && (largeImageUrl != null || smallImageUrl != null)) {
-            return sendPresence(activity, status, activityUrl, largeCached, smallCached, buttons, force)
+            return sendPresence(activity, status, activityUrl, largeCached, smallCached, buttons, force, expiresAt)
         }
 
-        val queued = sendPresence(activity, status, activityUrl, largeCached, smallCached, buttons, force)
+        val queued = sendPresence(activity, status, activityUrl, largeCached, smallCached, buttons, force, expiresAt)
 
         if (!currentActivityHadImages || accessToken == null || (samePending && imageResolutionJob?.isActive == true)) return queued
 
@@ -364,7 +483,7 @@ object DiscordRpcManager {
                     val latest = pendingActivity ?: return@launch
                     if (latest.songId != songId || latest.status != status || !sameDiscordActivity(latest.activity, activity)) return@launch
                     if (newLarge != sentLarge || newSmall != sentSmall) {
-                        sendPresence(latest.activity, status, activityUrl, newLarge, newSmall, buttons)
+                        sendPresence(latest.activity, status, activityUrl, newLarge, newSmall, buttons, expiresAt = expiresAt)
                         sentLarge = newLarge
                         sentSmall = newSmall
                     }
@@ -384,6 +503,7 @@ object DiscordRpcManager {
         smallImage: String?,
         buttons: List<Pair<String, String>>,
         force: Boolean = false,
+        expiresAt: TimeMark? = null,
     ): Boolean {
         if (shuttingDown || pendingActivity == null) return false
         val sender = presenceSender ?: return false
@@ -430,6 +550,7 @@ object DiscordRpcManager {
                 needsPresenceResend = true
                 Logger.w(TAG, "presence failed generation=$generation")
             },
+            expiresAt = expiresAt,
         )
         return true
     }
@@ -446,8 +567,14 @@ object DiscordRpcManager {
 
     fun clear(): Boolean {
         if (shuttingDown) return false
+        requestedActivity.value = null
+        return initialized
+    }
+
+    private fun clearPublishedActivity(): Boolean {
+        if (shuttingDown) return false
         pendingActivity = null
-        playbackActive.value = false
+        presenceActive.value = false
         imageResolutionJob?.cancel()
         imageResolutionJob = null
         if (pendingPresence?.activity == null && pendingPresence != null) return true
@@ -551,13 +678,29 @@ object DiscordRpcManager {
     }
 
     fun refreshPresence(
-        activity: DiscordActivity,
+        activity: DiscordActivity? = null,
         songId: String? = null,
         isPlaying: Boolean = true,
+        isLoading: Boolean = false,
     ): RefreshResult {
         if (!ready || shuttingDown || !Settings.shared.enableDiscordIntegration) return RefreshResult.NotReady
         if (presenceSender == null) return RefreshResult.Error
-        return if (setActivity(activity, songId, isPlaying, force = true)) RefreshResult.Queued else RefreshResult.NotReady
+        if (activity == null) {
+            activityRevision.update { it + 1L }
+            return RefreshResult.Queued
+        }
+        return if (setActivity(
+                activity,
+                songId,
+                isPlaying,
+                force = true,
+                isLoading = isLoading,
+            )
+        ) {
+            RefreshResult.Queued
+        } else {
+            RefreshResult.NotReady
+        }
     }
 
     private suspend fun handleGatewayEvent(event: GatewayEvent) {
@@ -573,7 +716,7 @@ object DiscordRpcManager {
                 _connectionStatus.value = Status.Connected
                 clearLastError()
                 needsPresenceResend = true
-                pendingActivity?.let { setActivity(it.activity, it.songId, it.isPlaying, it.status) }
+                activityRevision.update { it + 1L }
                 presenceSender?.setReady(true)
                 val token = accessToken ?: return
                 val generation = accountGeneration.current()
@@ -619,6 +762,8 @@ object DiscordRpcManager {
                 val shouldClear = ready
                 shuttingDown = true
                 gatewayRequested = false
+                activityJob?.cancelAndJoin()
+                activityJob = null
                 lifecycleJob?.cancelAndJoin()
                 lifecycleJob = null
                 accountGeneration.next()
@@ -633,6 +778,7 @@ object DiscordRpcManager {
                 presenceSender = null
                 presenceGeneration++
                 pendingActivity = null
+                requestedActivity.value = null
                 imageResolutionJob?.cancel()
                 imageResolutionJob = null
                 try {
@@ -649,7 +795,7 @@ object DiscordRpcManager {
                     initialized = false
                     currentSongId = null
                     currentIsPlaying = false
-                    playbackActive.value = false
+                    presenceActive.value = false
                     pendingPresence = null
                     lastActivity = null
                     needsPresenceResend = false
@@ -671,7 +817,8 @@ object DiscordRpcManager {
 
     fun logout() {
         accountGeneration.next()
-        playbackActive.value = false
+        requestedActivity.value = null
+        presenceActive.value = false
         accessToken = null
         profileJob?.cancel()
         profileJob = null
