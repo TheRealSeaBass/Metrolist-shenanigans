@@ -195,7 +195,8 @@ fun AppContentHost(
                     is Screen.Browse -> {
                         if (
                             BrowseState.selectedBrowseId == destination.browseId &&
-                            BrowseState.selectedBrowseParams == destination.params
+                            BrowseState.selectedBrowseParams == destination.params &&
+                            BrowseState.selectedArtistId == destination.artistId
                         ) {
                             BrowseScreen(colorScheme)
                         } else {

@@ -118,6 +118,7 @@ data class SharedSettingsHost(
     val onFloatSettingChanged: (SettingsChangeEffect, Float) -> Unit = { _, _ -> },
     val hostChoices: Map<SettingsHostChoice, List<SettingsChoice>> = emptyMap(),
     val onHostChoiceSelected: (SettingsHostChoice, String) -> Unit = { _, _ -> },
+    val onAppIconClick: (() -> Unit)? = null,
     val onSeedColorSelected: (Long) -> Unit = {},
     val lyricsPreview: @Composable (Modifier) -> Unit = { LyricsSettingsPreview(it) },
     val playbackSpeedEnabled: Boolean = true,
@@ -239,6 +240,13 @@ enum class SettingsTone {
     NEUTRAL,
 }
 
+@Composable
+fun buildSettingsGroups(content: @Composable SettingsPageRegistryBuilder.() -> Unit): List<SettingsGroupRegistration> {
+    val builder = SettingsPageRegistryBuilder()
+    builder.content()
+    return builder.build()
+}
+
 class SettingsPageRegistryBuilder internal constructor() {
     private val groups = mutableListOf<SettingsGroupRegistration>()
 
@@ -254,6 +262,10 @@ class SettingsPageRegistryBuilder internal constructor() {
         val builder = SettingsGroupRegistryBuilder(id, title, description, enabled, footer)
         builder.content()
         groups += builder.build()
+    }
+
+    fun groups(registrations: List<SettingsGroupRegistration>) {
+        groups.addAll(registrations)
     }
 
     internal fun build(): List<SettingsGroupRegistration> = groups.toList()
@@ -415,6 +427,7 @@ class SettingsGroupRegistryBuilder internal constructor(
         title: String,
         description: String? = null,
         valueLabel: String? = null,
+        choices: List<SettingsChoice> = emptyList(),
         confirmationMessage: String? = null,
         enabled: Boolean = true,
         onClick: () -> Unit,
@@ -427,6 +440,7 @@ class SettingsGroupRegistryBuilder internal constructor(
                 control = SettingsControl.ACTION,
                 enabled = enabled,
                 valueLabel = valueLabel,
+                choices = choices,
                 confirmationMessage = confirmationMessage,
                 onClick = onClick,
             )
@@ -468,13 +482,14 @@ internal class SettingsUiRegistryBuilder {
         subtitle: String? = null,
         icon: ImageVector,
         tone: SettingsTone,
+        searchTerms: List<String> = emptyList(),
         content: @Composable SettingsPageRegistryBuilder.() -> Unit,
     ) {
         val builder = SettingsPageRegistryBuilder()
         builder.content()
         val groups = builder.build()
         val orderedGroups = remember(id, groups) { groups.prioritized(id) }
-        pages += SettingsPageRegistration(id, title, subtitle, icon, tone, orderedGroups)
+        pages += SettingsPageRegistration(id, title, subtitle, icon, tone, orderedGroups, searchTerms = searchTerms)
     }
 
     fun customPage(

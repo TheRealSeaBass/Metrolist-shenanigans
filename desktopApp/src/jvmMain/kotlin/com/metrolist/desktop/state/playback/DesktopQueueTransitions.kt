@@ -53,7 +53,6 @@ internal class DesktopQueueTransitions(
     private var targetKey: Long? = null
     private var targetSongId: String? = null
     private var originalSong: SongItem? = null
-    private var originalResource: PlaybackResource? = null
     private var originalInstanceId = 0L
     private var preloadJob: Job? = null
     private var preloadToken: MusicPlayer.PlaybackPreloadToken? = null
@@ -181,7 +180,7 @@ internal class DesktopQueueTransitions(
                     startPlaying = startPlaying,
                     beforeResume = {
                         queue.getNext()
-                        player.setCurrentSong(song, resource)
+                        player.setCurrentSong(song)
                     },
                 )
             ) {
@@ -264,6 +263,7 @@ internal class DesktopQueueTransitions(
                             startPositionMs = plan?.incomingStartMs ?: 0L,
                             tempo = plan?.incomingTempo ?: 1f,
                             shouldCommit = { context.isActive },
+                            song = next,
                         )
                     } ?: return@launch
                 if (!allowed() || !hasCurrentTarget() || player.currentPlaybackInstanceId != instanceId) {
@@ -333,7 +333,6 @@ internal class DesktopQueueTransitions(
         }
         if (plan.incomingTempo != plannedMix.incomingTempo) player.setNextTempo(plan.incomingTempo)
         originalSong = player.currentSong.value
-        originalResource = player.currentPlaybackResource.value
         originalInstanceId = player.currentPlaybackInstanceId
         isCrossfading = true
         player.isCrossfading = true
@@ -361,7 +360,7 @@ internal class DesktopQueueTransitions(
                 startPlaying = pendingEof || player.wantsPlayback,
                 beforeResume = {
                     queue.getNext()
-                    player.setCurrentSong(next, resource)
+                    player.setCurrentSong(next)
                 },
             )
         if (!promoted) {
@@ -381,7 +380,6 @@ internal class DesktopQueueTransitions(
         mixing = false
         finishMixState.value = false
         originalSong = null
-        originalResource = null
         originalInstanceId = 0L
         pendingEof = false
         if (plan.incomingTempo != 1f) recoverTempo(plan.incomingTempo)
@@ -418,7 +416,6 @@ internal class DesktopQueueTransitions(
             return
         }
         originalSong = player.currentSong.value
-        originalResource = player.currentPlaybackResource.value
         originalInstanceId = player.currentPlaybackInstanceId
         isCrossfading = true
         player.isCrossfading = true
@@ -462,7 +459,7 @@ internal class DesktopQueueTransitions(
                 startPlaying = pendingEof || player.wantsPlayback,
                 beforeResume = {
                     queue.getNext()
-                    player.setCurrentSong(next, resource)
+                    player.setCurrentSong(next)
                 },
             )
         if (!promoted) {
@@ -481,7 +478,6 @@ internal class DesktopQueueTransitions(
         isCrossfading = false
         player.isCrossfading = false
         originalSong = null
-        originalResource = null
         originalInstanceId = 0L
         pendingEof = false
     }
@@ -494,9 +490,8 @@ internal class DesktopQueueTransitions(
         player.clearAutomixOutput()
         player.setCrossfadeSampling(null)
         crossfadeJob = null
-        originalSong?.let { player.setCurrentSong(it, originalResource) }
+        originalSong?.let { player.setCurrentSong(it) }
         originalSong = null
-        originalResource = null
         originalInstanceId = 0L
         video.updateVideoAudioRouting()
     }

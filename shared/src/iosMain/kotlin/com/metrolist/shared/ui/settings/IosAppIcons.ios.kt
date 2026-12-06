@@ -7,15 +7,19 @@ import androidx.compose.runtime.rememberUpdatedState
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.app_icon_aurum_dark
 import com.metrolist.shared.generated.resources.app_icon_aurum_light
-import com.metrolist.shared.generated.resources.app_icon_gradient
+import com.metrolist.shared.generated.resources.app_icon_gradient_dark
+import com.metrolist.shared.generated.resources.app_icon_gradient_light
 import com.metrolist.shared.generated.resources.app_icon_haze_dark
 import com.metrolist.shared.generated.resources.app_icon_haze_light
 import com.metrolist.shared.generated.resources.app_icon_leap_dark
 import com.metrolist.shared.generated.resources.app_icon_leap_light
+import com.metrolist.shared.generated.resources.app_icon_metromallow
 import com.metrolist.shared.generated.resources.app_icon_original
 import com.metrolist.shared.generated.resources.app_icon_pride_aurora
 import com.metrolist.shared.generated.resources.app_icon_pride_spectrum
 import com.metrolist.shared.generated.resources.app_icon_static
+import com.metrolist.shared.generated.resources.app_icon_train_black
+import com.metrolist.shared.generated.resources.app_icon_train_white
 import com.metrolist.shared.generated.resources.app_icon_zenith_dark
 import com.metrolist.shared.generated.resources.app_icon_zenith_light
 import com.metrolist.shared.settings.Settings
@@ -39,12 +43,16 @@ private enum class IosAppIcon(
     ARCTIC_HAZE(Res.string.app_icon_haze_light),
     LEAP_DARK(Res.string.app_icon_leap_dark),
     LAVENDER_LEAP(Res.string.app_icon_leap_light),
+    METROMALLOW(Res.string.app_icon_metromallow),
     PRIDE_SPECIAL(Res.string.app_icon_pride_aurora),
     PRIDE_SPECTRUM(Res.string.app_icon_pride_spectrum),
     STATIC(Res.string.app_icon_static),
     ZENITH_WHITE(Res.string.app_icon_zenith_dark),
     ZENITH_BLACK(Res.string.app_icon_zenith_light),
-    GRADIENT(Res.string.app_icon_gradient),
+    GRADIENT(Res.string.app_icon_gradient_dark),
+    GRADIENT_LIGHT(Res.string.app_icon_gradient_light),
+    TRAIN_BLACK(Res.string.app_icon_train_black),
+    TRAIN_WHITE(Res.string.app_icon_train_white),
     ;
 
     val assetName: String? get() = name.takeUnless { this == ORIGINAL }

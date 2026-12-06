@@ -362,12 +362,16 @@
 					"ARCTIC_HAZE",
 					"LEAP_DARK",
 					"LAVENDER_LEAP",
+					"METROMALLOW",
 					"PRIDE_SPECIAL",
 					"PRIDE_SPECTRUM",
 					"STATIC",
 					"ZENITH_WHITE",
 					"ZENITH_BLACK",
 					"GRADIENT",
+					"GRADIENT_LIGHT",
+					"TRAIN_BLACK",
+					"TRAIN_WHITE",
 				);
 				CODE_SIGN_STYLE = Automatic;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -398,12 +402,16 @@
 					"ARCTIC_HAZE",
 					"LEAP_DARK",
 					"LAVENDER_LEAP",
+					"METROMALLOW",
 					"PRIDE_SPECIAL",
 					"PRIDE_SPECTRUM",
 					"STATIC",
 					"ZENITH_WHITE",
 					"ZENITH_BLACK",
 					"GRADIENT",
+					"GRADIENT_LIGHT",
+					"TRAIN_BLACK",
+					"TRAIN_WHITE",
 				);
 				CODE_SIGN_STYLE = Automatic;
 				FRAMEWORK_SEARCH_PATHS = (

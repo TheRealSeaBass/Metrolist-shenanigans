@@ -20,6 +20,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -84,7 +85,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
@@ -123,7 +123,6 @@ import com.metrolist.shared.generated.resources.lyrics_provided_by
 import com.metrolist.shared.generated.resources.more_lyrics_options
 import com.metrolist.shared.generated.resources.more_options
 import com.metrolist.shared.generated.resources.next
-import com.metrolist.shared.generated.resources.now_playing
 import com.metrolist.shared.generated.resources.pause
 import com.metrolist.shared.generated.resources.play
 import com.metrolist.shared.generated.resources.previous
@@ -150,6 +149,7 @@ import com.metrolist.shared.settings.PlayerType
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.LocalIsTv
 import com.metrolist.shared.ui.components.CrossfadeArtwork
+import com.metrolist.shared.ui.components.ExplicitBadge
 import com.metrolist.shared.ui.components.PlayerConnectedButtonGroup
 import com.metrolist.shared.ui.components.PlayerLikeShareButtons
 import com.metrolist.shared.ui.components.PlayerPrimaryControls
@@ -161,16 +161,20 @@ import com.metrolist.shared.ui.components.VintageClassicControlsText
 import com.metrolist.shared.ui.components.VintagePlayerControls
 import com.metrolist.shared.ui.components.VintagePlayerControlsText
 import com.metrolist.shared.ui.components.formatSleepTimerRemaining
+import com.metrolist.shared.ui.components.hasPreviousTrack
+import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.components.lyrics.ActiveLyricsLineContent
 import com.metrolist.shared.ui.components.lyrics.LyricsOffsetEditor
 import com.metrolist.shared.ui.components.lyrics.LyricsView
 import com.metrolist.shared.ui.components.lyrics.contextLyricsText
 import com.metrolist.shared.ui.components.lyrics.rememberCaptionLyricsPositionState
 import com.metrolist.shared.ui.components.lyrics.resolveLyricsTextColor
+import com.metrolist.shared.ui.components.nextArtworkUrl
 import com.metrolist.shared.ui.components.playbackMarquee
 import com.metrolist.shared.ui.components.playerControlBlend
+import com.metrolist.shared.ui.components.playerInactiveControlContainerColor
+import com.metrolist.shared.ui.components.previousArtworkUrl
 import com.metrolist.shared.ui.components.rememberTrackMarquee
-import com.metrolist.shared.ui.components.vintageOnButtonColor
 import com.metrolist.shared.ui.haptics.HapticEvent
 import com.metrolist.shared.ui.haptics.rememberMetrolistHaptics
 import com.metrolist.shared.ui.icons.MetrolistIcons
@@ -197,6 +201,7 @@ internal fun TabletPlayerContent(
     onLyricsOffsetChange: (Int) -> Unit,
     onDoneLyricsOffset: () -> Unit,
     currentSong: PlayerViewModel.SongUiModel?,
+    replacementArtworkReady: Boolean,
     crossfadeNextArtworkUrl: String?,
     artworkCrossfadeProgress: () -> Float,
     isPlaying: Boolean,
@@ -339,7 +344,6 @@ internal fun TabletPlayerContent(
                                             videoDescription = stringResource(Res.string.video),
                                             isVideoActive = isVideoModeActive,
                                             isResolving = isVideoModeResolving,
-                                            contentColor = textBackgroundColor,
                                             onSongClick = {
                                                 hapticManager.perform(HapticEvent.PRESS)
                                                 playerConnection?.setVideoMode(false)
@@ -406,17 +410,27 @@ internal fun TabletPlayerContent(
                                     )
                                 }
                             } else if (currentSong?.displayThumbnail != null || showVideoSurface) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
+                                ArtworkSwipeBox(
+                                    enabled = artworkSwipeEnabled,
+                                    sensitivity = artworkSwipeSensitivity,
+                                    canNavigatePrevious = uiState.hasPreviousTrack(),
+                                    canNavigateNext = uiState.canSkipNext,
+                                    previousArtworkUrl = uiState.previousArtworkUrl(),
+                                    nextArtworkUrl = uiState.nextArtworkUrl(),
+                                    trackKey =
+                                        uiState.queueItems.getOrNull(uiState.currentQueueIndex)?.id?.let { id ->
+                                            "$id#${uiState.queueEntryKeys.getOrNull(uiState.currentQueueIndex)}"
+                                        },
+                                    trackArtworkUrl = uiState.queueItems.getOrNull(uiState.currentQueueIndex)?.thumbnail,
+                                    replacementArtworkReady = replacementArtworkReady,
+                                    currentPositionFlow = viewModel.currentPosition,
+                                    playbackTrackKey = viewModel::currentTrackKey,
+                                    onPrevious = viewModel::previous,
+                                    onNext = viewModel::next,
                                     modifier =
                                         Modifier
                                             .requiredSize(artworkSize)
-                                            .artworkSwipe(
-                                                enabled = artworkSwipeEnabled,
-                                                sensitivity = artworkSwipeSensitivity,
-                                                onPrevious = viewModel::previous,
-                                                onNext = viewModel::next,
-                                            ).artworkSeekGestures(
+                                            .artworkSeekGestures(
                                                 seekEnabled = !isListenTogetherGuest,
                                                 stepMs = artworkSeekStepMs,
                                                 onTap = null,
@@ -424,6 +438,20 @@ internal fun TabletPlayerContent(
                                                 progressive = Settings.shared.seekExtraSeconds,
                                                 onSeek = onArtworkSeek,
                                             ),
+                                    overlay = {
+                                        SeekFeedbackOverlay(
+                                            feedback = seekFeedback,
+                                            visible = seekFeedbackVisible,
+                                        )
+                                    },
+                                    adjacentArtwork = { url ->
+                                        AsyncImage(
+                                            url = url,
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(PlayerArtworkCornerRadius)),
+                                        )
+                                    },
                                 ) {
                                     if (showVideoSurface) {
                                         platform.MusicVideoSurface(
@@ -452,10 +480,6 @@ internal fun TabletPlayerContent(
                                             Modifier.requiredSize(artworkSize).clip(RoundedCornerShape(PlayerArtworkCornerRadius)),
                                         )
                                     }
-                                    SeekFeedbackOverlay(
-                                        feedback = seekFeedback,
-                                        visible = seekFeedbackVisible,
-                                    )
                                 }
                             }
 
@@ -529,7 +553,6 @@ internal fun TabletPlayerContent(
                                     canSeek = !isListenTogetherGuest,
                                     isCasting = castState.isConnected,
                                     songId = currentSong?.id,
-                                    progressColor = textBackgroundColor.takeIf { playerType == PlayerType.CLASSIC },
                                     timerTextStyle = MaterialTheme.typography.labelLarge,
                                     isLive = uiState.isLive,
                                 )
@@ -563,7 +586,7 @@ internal fun TabletPlayerContent(
                                                 hapticManager.perform(HapticEvent.PRESS)
                                                 viewModel.next()
                                             },
-                                            sideButtonColor = textBackgroundColor,
+                                            sideButtonColor = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.fillMaxWidth(),
                                         )
                                     } else {
@@ -833,6 +856,9 @@ private fun LandscapePlayerCastButton(
 private val LandscapeRightPaneStartGap = 24.dp
 private val LandscapeRightPaneEndGap = 32.dp
 
+/** Hides neighboring landscape artwork; keep padding below the 32.dp pane gap. */
+private val LandscapeArtworkSwipeEdgePadding = 24.dp
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun LandscapePlayerContent(
@@ -843,6 +869,7 @@ internal fun LandscapePlayerContent(
     onLyricsOffsetChange: (Int) -> Unit,
     onDoneLyricsOffset: () -> Unit,
     currentSong: PlayerViewModel.SongUiModel?,
+    replacementArtworkReady: Boolean,
     crossfadeNextArtworkUrl: String?,
     artworkCrossfadeProgress: () -> Float,
     isPlaying: Boolean,
@@ -917,16 +944,16 @@ internal fun LandscapePlayerContent(
                 .landscapePlayerInsets(),
     ) {
         val compactHeight = maxHeight < 520.dp
-        val centerControls = !isTv && maxHeight >= 600.dp
+        val centerControls = !isTv
         val primaryControlSize = if (compactHeight) 64.dp else 104.dp
         val horizontalPadding = if (compactHeight) 16.dp else LandscapePlayerHorizontalPadding
         val verticalPadding = if (compactHeight) 8.dp else LandscapePlayerVerticalPadding
         val topButtonSize = if (compactHeight) 36.dp else 40.dp
         // Phones keep cast and the audio/video switch in the player menu; only TV has room for the switch on top.
         val showTopVideoSwitch = showVideoButton && isTv
-        // Only the TV audio/video switcher and the classic header sit above the controls.
+        // Only the TV audio/video switcher sits above the controls.
         val controlsTopPadding =
-            if (showTopVideoSwitch || playerType == PlayerType.CLASSIC) {
+            if (showTopVideoSwitch) {
                 topButtonSize + if (compactHeight) 4.dp else 16.dp
             } else {
                 0.dp
@@ -944,7 +971,7 @@ internal fun LandscapePlayerContent(
                 shapes = IconButtonDefaults.shapes(shape = CircleShape),
                 colors =
                     IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        containerColor = playerInactiveControlContainerColor(),
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     ),
                 modifier =
@@ -1061,7 +1088,9 @@ internal fun LandscapePlayerContent(
                             touchTarget = if (compactHeight) 36.dp else 40.dp,
                         )
 
-                        overflowButton()
+                        Box(modifier = Modifier.padding(start = 8.dp)) {
+                            overflowButton()
+                        }
                     }
                 }
             }
@@ -1090,44 +1119,6 @@ internal fun LandscapePlayerContent(
             )
         }
 
-        if (!showTopVideoSwitch && isClassic) {
-            Box(
-                modifier =
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = verticalPadding, end = LandscapeRightPaneEndGap)
-                        .width(rightPaneWidth)
-                        .heightIn(min = topButtonSize)
-                        .padding(horizontal = topButtonSize + 12.dp)
-                        .zIndex(1f)
-                        .focusProperties { if (isTv && playPauseFocusRequester != null) down = playPauseFocusRequester },
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = stringResource(Res.string.now_playing),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = controlsColor,
-                        maxLines = 1,
-                    )
-                    uiState.queueTitle?.takeIf { it.isNotBlank() }?.let { playingFrom ->
-                        Text(
-                            text = playingFrom,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = controlsColor.copy(alpha = 0.8f),
-                            maxLines = 1,
-                            modifier =
-                                Modifier.playbackMarquee(
-                                    iterations = if (LocalPlayerContentActive.current) 1 else 0,
-                                    initialDelayMillis = 3000,
-                                    velocity = 30.dp,
-                                ),
-                        )
-                    }
-                }
-            }
-        }
-
         if (showTopVideoSwitch) {
             Box(
                 modifier =
@@ -1145,7 +1136,6 @@ internal fun LandscapePlayerContent(
                         videoDescription = stringResource(Res.string.video),
                         isVideoActive = isVideoModeActive,
                         isResolving = isVideoModeResolving,
-                        contentColor = controlsColor,
                         onSongClick = {
                             hapticManager.perform(HapticEvent.PRESS)
                             playerConnection?.setVideoMode(false)
@@ -1195,6 +1185,16 @@ internal fun LandscapePlayerContent(
                 Column(modifier = Modifier.fillMaxSize()) {
                     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
                         val artworkSize = if (isTv) tvArtworkSize else minOf(maxHeight, maxWidth)
+                        // Limit swipes to the artwork lane in landscape.
+                        val artworkSwipeEdgePadding =
+                            if (usesFullscreenThumbnail || usesCanvasThumbnail) {
+                                0.dp
+                            } else {
+                                minOf(
+                                    LandscapeArtworkSwipeEdgePadding,
+                                    ((maxWidth - artworkSize) / 2).coerceAtLeast(0.dp),
+                                )
+                            }
                         AnimatedContent(
                             targetState = uiState.isLyricsVisible,
                             transitionSpec = { fadeIn() togetherWith fadeOut() },
@@ -1217,42 +1217,63 @@ internal fun LandscapePlayerContent(
                                     isBuffering = castState.isBuffering,
                                 )
                             } else if (showVideoSurface || currentSong?.displayThumbnail != null) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier =
-                                        if (usesFullscreenThumbnail || usesCanvasThumbnail) {
-                                            Modifier
-                                                .fillMaxSize()
-                                                .artworkSwipe(
-                                                    enabled = artworkSwipeEnabled,
-                                                    sensitivity = artworkSwipeSensitivity,
-                                                    onPrevious = viewModel::previous,
-                                                    onNext = viewModel::next,
-                                                ).artworkSeekGestures(
-                                                    seekEnabled = !isListenTogetherGuest,
-                                                    stepMs = artworkSeekStepMs,
-                                                    onTap = null,
-                                                    tapLabel = null,
-                                                    progressive = Settings.shared.seekExtraSeconds,
-                                                    onSeek = onArtworkSeek,
-                                                )
-                                        } else {
-                                            Modifier
-                                                .requiredSize(artworkSize)
-                                                .artworkSwipe(
-                                                    enabled = artworkSwipeEnabled,
-                                                    sensitivity = artworkSwipeSensitivity,
-                                                    onPrevious = viewModel::previous,
-                                                    onNext = viewModel::next,
-                                                ).artworkSeekGestures(
-                                                    seekEnabled = !isListenTogetherGuest,
-                                                    stepMs = artworkSeekStepMs,
-                                                    onTap = null,
-                                                    tapLabel = null,
-                                                    progressive = Settings.shared.seekExtraSeconds,
-                                                    onSeek = onArtworkSeek,
-                                                )
+                                ArtworkSwipeBox(
+                                    enabled = artworkSwipeEnabled,
+                                    sensitivity = artworkSwipeSensitivity,
+                                    canNavigatePrevious = uiState.hasPreviousTrack(),
+                                    canNavigateNext = uiState.canSkipNext,
+                                    previousArtworkUrl = uiState.previousArtworkUrl(),
+                                    nextArtworkUrl = uiState.nextArtworkUrl(),
+                                    trackKey =
+                                        uiState.queueItems.getOrNull(uiState.currentQueueIndex)?.id?.let { id ->
+                                            "$id#${uiState.queueEntryKeys.getOrNull(uiState.currentQueueIndex)}"
                                         },
+                                    trackArtworkUrl = uiState.queueItems.getOrNull(uiState.currentQueueIndex)?.thumbnail,
+                                    replacementArtworkReady = replacementArtworkReady,
+                                    currentPositionFlow = viewModel.currentPosition,
+                                    playbackTrackKey = viewModel::currentTrackKey,
+                                    onPrevious = viewModel::previous,
+                                    onNext = viewModel::next,
+                                    swipeEdgePadding = artworkSwipeEdgePadding,
+                                    modifier =
+                                        (
+                                            if (usesFullscreenThumbnail || usesCanvasThumbnail) {
+                                                Modifier.fillMaxSize()
+                                            } else {
+                                                Modifier.requiredSize(
+                                                    width = artworkSize + artworkSwipeEdgePadding * 2,
+                                                    height = artworkSize,
+                                                )
+                                            }
+                                        ).clipToBounds().artworkSeekGestures(
+                                            seekEnabled = !isListenTogetherGuest,
+                                            stepMs = artworkSeekStepMs,
+                                            onTap = null,
+                                            tapLabel = null,
+                                            progressive = Settings.shared.seekExtraSeconds,
+                                            onSeek = onArtworkSeek,
+                                        ),
+                                    overlay = {
+                                        SeekFeedbackOverlay(
+                                            feedback = seekFeedback,
+                                            visible = seekFeedbackVisible,
+                                        )
+                                    },
+                                    adjacentArtwork = { url ->
+                                        AsyncImage(
+                                            url = url,
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier =
+                                                if (usesFullscreenThumbnail || usesCanvasThumbnail) {
+                                                    Modifier.fillMaxSize()
+                                                } else {
+                                                    Modifier
+                                                        .fillMaxSize()
+                                                        .clip(RoundedCornerShape(PlayerArtworkCornerRadius))
+                                                },
+                                        )
+                                    },
                                 ) {
                                     if (showVideoSurface) {
                                         platform.MusicVideoSurface(
@@ -1281,10 +1302,6 @@ internal fun LandscapePlayerContent(
                                             Modifier.requiredSize(artworkSize).clip(RoundedCornerShape(PlayerArtworkCornerRadius)),
                                         )
                                     }
-                                    SeekFeedbackOverlay(
-                                        feedback = seekFeedback,
-                                        visible = seekFeedbackVisible,
-                                    )
                                 }
                             }
                         }
@@ -1352,34 +1369,40 @@ internal fun LandscapePlayerContent(
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = currentSong?.title ?: stringResource(Res.string.unknown),
-                                        style =
-                                            if (compactHeight) {
-                                                MaterialTheme.typography.titleLarge
-                                            } else {
-                                                MaterialTheme.typography.headlineSmall
-                                            },
-                                        color = controlsColor,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier =
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .clipToBounds()
-                                                .clickable(enabled = currentSong?.albumId != null) {
-                                                    currentSong?.albumId?.let(onNavigateToAlbum)
-                                                }.then(
-                                                    currentSong?.let { song ->
-                                                        rememberTrackMarquee(
-                                                            trackId = song.id,
-                                                            enabled = LocalPlayerContentActive.current,
-                                                            initialDelayMillis = 3000L,
-                                                        )
-                                                    } ?: Modifier,
-                                                ),
-                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (currentSong?.isExplicit == true) {
+                                            ExplicitBadge(Modifier.size(if (compactHeight) 16.dp else 18.dp))
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                        }
+                                        Text(
+                                            text = currentSong?.title ?: stringResource(Res.string.unknown),
+                                            style =
+                                                if (compactHeight) {
+                                                    MaterialTheme.typography.titleLarge
+                                                } else {
+                                                    MaterialTheme.typography.headlineSmall
+                                                },
+                                            color = controlsColor,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier =
+                                                Modifier
+                                                    .weight(1f)
+                                                    .clipToBounds()
+                                                    .clickable(enabled = currentSong?.albumId != null) {
+                                                        currentSong?.albumId?.let(onNavigateToAlbum)
+                                                    }.then(
+                                                        currentSong?.let { song ->
+                                                            rememberTrackMarquee(
+                                                                trackId = song.id,
+                                                                enabled = LocalPlayerContentActive.current,
+                                                                initialDelayMillis = 3000L,
+                                                            )
+                                                        } ?: Modifier,
+                                                    ),
+                                        )
+                                    }
                                     PlayerArtistLine(
                                         artists = currentSong?.artists,
                                         onNavigateToArtist = onNavigateToArtist,
@@ -1423,18 +1446,34 @@ internal fun LandscapePlayerContent(
                                             hapticManager.perform(HapticEvent.PRESS)
                                             onShowPlayerMenu()
                                         },
-                                        buttonColor = controlsColor,
-                                        onButtonColor = vintageOnButtonColor(controlsColor),
+                                        buttonColor = playerInactiveControlContainerColor(),
+                                        onButtonColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                         showExpandButton = false,
                                     )
+                                } else if (uiState.isLyricsVisible) {
+                                    // Like portrait, lyrics controls replace like/share so the title keeps its width.
+                                    LyricsMenuButton(onShowLyricsMenu)
                                 } else {
-                                    PlayerActionButtons(
-                                        uiState = uiState,
+                                    PlayerLikeShareButtons(
                                         isLiked = isLiked,
-                                        onShareSong = onShareSong,
-                                        onAltShareSong = onAltShareSong,
-                                        onToggleLike = onToggleLike,
-                                        onShowLyricsMenu = onShowLyricsMenu,
+                                        onLikeClick = {
+                                            hapticManager.perform(HapticEvent.PRESS)
+                                            onToggleLike()
+                                        },
+                                        onShareClick = {
+                                            hapticManager.perform(HapticEvent.PRESS)
+                                            onShareSong()
+                                        },
+                                        onAltShareClick =
+                                            onAltShareSong?.let { copySongLink ->
+                                                { onCopied ->
+                                                    hapticManager.perform(HapticEvent.PRESS)
+                                                    copySongLink(onCopied)
+                                                }
+                                            },
+                                        groupHeight = if (compactHeight) 36.dp else 40.dp,
+                                        buttonWidth = if (compactHeight) 44.dp else 48.dp,
+                                        iconSize = 20.dp,
                                     )
                                 }
                             }
@@ -1451,13 +1490,12 @@ internal fun LandscapePlayerContent(
                                 canSeek = !isListenTogetherGuest,
                                 isCasting = castState.isConnected,
                                 songId = currentSong?.id,
-                                progressColor = controlsColor.takeIf { isClassic },
                                 timerTextStyle = MaterialTheme.typography.labelLarge,
                                 isLive = uiState.isLive,
                             )
 
                             if (centerControls) {
-                                Spacer(Modifier.height(24.dp))
+                                Spacer(Modifier.height(if (compactHeight) 12.dp else 24.dp))
                             } else if (!isTv) {
                                 Spacer(Modifier.weight(1f))
                             }
@@ -1512,9 +1550,9 @@ internal fun LandscapePlayerContent(
                                                     hapticManager.perform(HapticEvent.PRESS)
                                                     onToggleLike()
                                                 },
-                                                contentColor = controlsColor,
-                                                buttonColor = controlsColor,
-                                                onButtonColor = vintageOnButtonColor(controlsColor),
+                                                contentColor = MaterialTheme.colorScheme.primary,
+                                                buttonColor = MaterialTheme.colorScheme.primary,
+                                                onButtonColor = MaterialTheme.colorScheme.onPrimary,
                                                 modifier = Modifier.fillMaxWidth(),
                                                 buttonSize = primaryControlSize,
                                             )
@@ -1546,7 +1584,7 @@ internal fun LandscapePlayerContent(
                                                     hapticManager.perform(HapticEvent.PRESS)
                                                     viewModel.next()
                                                 },
-                                                sideButtonColor = controlsColor,
+                                                sideButtonColor = MaterialTheme.colorScheme.primary,
                                                 modifier = Modifier.fillMaxWidth(),
                                             )
                                         }
@@ -1603,80 +1641,31 @@ internal fun LandscapePlayerContent(
 }
 
 @Composable
-private fun PlayerActionButtons(
-    uiState: PlayerViewModel.PlayerUiState,
-    isLiked: Boolean,
-    onShareSong: () -> Unit,
-    onToggleLike: () -> Unit,
-    onShowLyricsMenu: () -> Unit,
-    onAltShareSong: ((onCopied: () -> Unit) -> Unit)? = null,
-) {
+private fun LyricsMenuButton(onShowLyricsMenu: () -> Unit) {
     val hapticManager = rememberMetrolistHaptics()
-
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (uiState.isLyricsVisible) {
-            FocusedPlayerActionIconButton(
-                onClick = {
-                    hapticManager.perform(HapticEvent.PRESS)
-                    onShowLyricsMenu()
-                },
-                shape = CircleShape,
-            ) {
-                Icon(
-                    MetrolistIcons.Default.MoreHoriz,
-                    contentDescription = stringResource(Res.string.more_lyrics_options),
-                    modifier = Modifier.size(24.dp),
-                )
-            }
-        } else {
-            PlayerLikeShareButtons(
-                isLiked = isLiked,
-                onLikeClick = {
-                    hapticManager.perform(HapticEvent.PRESS)
-                    onToggleLike()
-                },
-                onShareClick = {
-                    hapticManager.perform(HapticEvent.PRESS)
-                    onShareSong()
-                },
-                onAltShareClick =
-                    onAltShareSong?.let { copySongLink ->
-                        { onCopied ->
-                            hapticManager.perform(HapticEvent.PRESS)
-                            copySongLink(onCopied)
-                        }
-                    },
-                groupHeight = 40.dp,
-                buttonWidth = 48.dp,
-                iconSize = 20.dp,
-            )
-        }
-    }
-}
-
-@Composable
-private fun FocusedPlayerActionIconButton(
-    onClick: () -> Unit,
-    shape: Shape,
-    content: @Composable () -> Unit,
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-
     FilledIconButton(
-        onClick = onClick,
-        shapes = IconButtonDefaults.shapes(shape = shape),
-        interactionSource = interactionSource,
+        onClick = {
+            hapticManager.perform(HapticEvent.PRESS)
+            onShowLyricsMenu()
+        },
+        shapes = IconButtonDefaults.shapes(shape = CircleShape),
         colors =
             IconButtonDefaults.filledIconButtonColors(
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
+                containerColor = playerInactiveControlContainerColor(),
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             ),
         modifier =
             Modifier
-                .size(48.dp)
-                .focusedPlayerBorder(shape, color = MaterialTheme.colorScheme.onPrimary, borderWidth = 3.dp),
-        content = content,
-    )
+                .size(40.dp)
+                .focusedPlayerBorder(CircleShape, color = MaterialTheme.colorScheme.onSecondaryContainer, borderWidth = 3.dp)
+                .playerControlBlend(),
+    ) {
+        Icon(
+            MetrolistIcons.Default.MoreHoriz,
+            contentDescription = stringResource(Res.string.more_lyrics_options),
+            modifier = Modifier.size(24.dp),
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)

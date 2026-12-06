@@ -85,6 +85,7 @@ class AudioOutputMixer internal constructor(
     private var mixerThread: Thread? = null
     private var idleSinceNanos = 0L
     private var fullSinceNanos = 0L
+    private var audioEndFrame = 0L
     private var mixBuffer = FloatArray(0)
     private var outputBuffer = ByteArray(0)
     private var released = false
@@ -159,6 +160,7 @@ class AudioOutputMixer internal constructor(
         lineStarted = false
         lineOpens++
         writtenFrames = runCatching { opened.longFramePosition }.getOrDefault(0L)
+        audioEndFrame = writtenFrames
         chunks.clear()
         PlaybackEventLog.info(
             PlaybackEventKind.PLAYER,
@@ -206,6 +208,11 @@ class AudioOutputMixer internal constructor(
         }
         // A held voice still needs the output to advance to its start when nothing else is playing.
         if (bufferedFrames == 0) bufferedFrames = silenceUntilHold
+        // PipeWire takes only whole periods from a stream that is not draining, and the shared stream never drains,
+        // so silence pushes out the end of the last song mixed.
+        if (bufferedFrames == 0 && lineStarted && output is PipeWireAudioSink && (headFrameLocked() ?: audioEndFrame) < audioEndFrame) {
+            bufferedFrames = minChunkFrames
+        }
         if (bufferedFrames == 0) {
             fullSinceNanos = 0L
             if (voices.isNotEmpty()) {
@@ -282,6 +289,7 @@ class AudioOutputMixer internal constructor(
             ),
         )
         writtenFrames += frames
+        if (contributors.isNotEmpty()) audioEndFrame = writtenFrames
         pruneChunksLocked()
         wake.signalAll()
         return true
@@ -341,6 +349,7 @@ class AudioOutputMixer internal constructor(
         chunks.clear()
         runCatching { output.flush() }
         writtenFrames = runCatching { output.longFramePosition }.getOrDefault(writtenFrames)
+        audioEndFrame = writtenFrames
     }
 
     private fun closeLineLocked() {

@@ -13,22 +13,26 @@ import com.metrolist.android.R
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.app_icon_aurum_dark
 import com.metrolist.shared.generated.resources.app_icon_aurum_light
-import com.metrolist.shared.generated.resources.app_icon_gradient
+import com.metrolist.shared.generated.resources.app_icon_gradient_dark
+import com.metrolist.shared.generated.resources.app_icon_gradient_light
 import com.metrolist.shared.generated.resources.app_icon_haze_dark
 import com.metrolist.shared.generated.resources.app_icon_haze_light
 import com.metrolist.shared.generated.resources.app_icon_leap_dark
 import com.metrolist.shared.generated.resources.app_icon_leap_light
+import com.metrolist.shared.generated.resources.app_icon_metromallow
 import com.metrolist.shared.generated.resources.app_icon_original
 import com.metrolist.shared.generated.resources.app_icon_pride_aurora
 import com.metrolist.shared.generated.resources.app_icon_pride_spectrum
 import com.metrolist.shared.generated.resources.app_icon_static
+import com.metrolist.shared.generated.resources.app_icon_train_black
+import com.metrolist.shared.generated.resources.app_icon_train_white
 import com.metrolist.shared.generated.resources.app_icon_zenith_dark
 import com.metrolist.shared.generated.resources.app_icon_zenith_light
 import com.metrolist.shared.settings.Settings
 import org.jetbrains.compose.resources.StringResource
 
 private const val MANIFEST_PACKAGE = "com.metrolist.android"
-private val LEGACY_ALIAS_NAMES = listOf("MainActivityDefault", "MainActivityDynamic", "MainActivityDynamicBg", "MainActivityMetromallow")
+private val LEGACY_ALIAS_NAMES = listOf("MainActivityDefault", "MainActivityDynamic", "MainActivityDynamicBg")
 
 enum class AppIcon(
     val aliasName: String,
@@ -80,6 +84,12 @@ enum class AppIcon(
         previewRes = R.drawable.app_icon_lavender_leap_foreground,
         previewBackgroundRes = R.drawable.app_icon_lavender_leap_background,
     ),
+    METROMALLOW(
+        aliasName = "MainActivityMetromallow",
+        labelRes = Res.string.app_icon_metromallow,
+        previewRes = R.drawable.app_icon_metromallow_foreground,
+        previewBackgroundRes = R.drawable.app_icon_metromallow_background,
+    ),
     PRIDE_SPECIAL(
         aliasName = "MainActivityPrideSpecial",
         labelRes = Res.string.app_icon_pride_aurora,
@@ -112,8 +122,23 @@ enum class AppIcon(
     ),
     GRADIENT(
         aliasName = "MainActivityGradient",
-        labelRes = Res.string.app_icon_gradient,
+        labelRes = Res.string.app_icon_gradient_dark,
         previewRes = R.drawable.app_icon_gradient_full,
+    ),
+    GRADIENT_LIGHT(
+        aliasName = "MainActivityGradientLight",
+        labelRes = Res.string.app_icon_gradient_light,
+        previewRes = R.drawable.app_icon_gradient_light_full,
+    ),
+    TRAIN_BLACK(
+        aliasName = "MainActivityTrainBlack",
+        labelRes = Res.string.app_icon_train_black,
+        previewRes = R.drawable.app_icon_train_black_full,
+    ),
+    TRAIN_WHITE(
+        aliasName = "MainActivityTrainWhite",
+        labelRes = Res.string.app_icon_train_white,
+        previewRes = R.drawable.app_icon_train_white_full,
     ),
     ;
 
