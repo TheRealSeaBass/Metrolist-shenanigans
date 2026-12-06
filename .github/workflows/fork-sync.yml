@@ -41,17 +41,39 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git fetch --no-tags https://github.com/MetrolistGroup/Metrolist.git main
+          upstream="$(git rev-parse --short=10 FETCH_HEAD)"
           if git merge-base --is-ancestor FETCH_HEAD HEAD; then
-            echo "main already contains Metrolist main."
+            echo "main already contains Metrolist main $upstream." | tee -a "$GITHUB_STEP_SUMMARY"
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! git merge --no-edit -m "Merge Metrolist main" FETCH_HEAD; then
+            {
+              echo "### Metrolist main $upstream conflicts with this fork"
+              echo
+              git diff --name-only --diff-filter=U | sed 's/.*/- `&`/'
+              echo
+              echo "The scheduled sync task resolves conflicts as [FORK.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/FORK.md) describes. To merge by hand: \`git pull https://github.com/MetrolistGroup/Metrolist.git main\`"
+            } >> "$GITHUB_STEP_SUMMARY"
             git merge --abort
-            echo "::error::Metrolist main conflicts with this fork. Merge it by hand with: git pull https://github.com/MetrolistGroup/Metrolist.git main"
+            echo "::error::Metrolist main $upstream conflicts with this fork."
             exit 1
           fi
-          git push origin HEAD:main
+          if ! git push origin HEAD:main 2> push.log; then
+            cat push.log >&2
+            {
+              echo "### The merge of Metrolist main $upstream could not be pushed"
+              echo
+              echo '```'
+              tail -n 5 push.log
+              echo '```'
+              echo
+              echo 'Merges that change workflow files need a `FORK_SYNC_TOKEN` secret with the Workflows permission; without one, the scheduled sync task merges them through a pull request.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::The merge of Metrolist main $upstream could not be pushed."
+            exit 1
+          fi
+          echo "Merged Metrolist main $upstream." | tee -a "$GITHUB_STEP_SUMMARY"
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
       # A push made with the workflow token starts no workflows; a personal token's push starts the build itself.
