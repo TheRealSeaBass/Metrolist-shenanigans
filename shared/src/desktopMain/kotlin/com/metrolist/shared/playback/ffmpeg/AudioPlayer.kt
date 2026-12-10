@@ -161,7 +161,7 @@ class AudioPlayer(
         val prepared = prepareDecoder(startPaused, inputStream) { AudioDecoder(inputStream, maximumSize) }
         if (!prepared) {
             (inputStream as? PlaybackPositionInput)?.streamFailure?.let { lastPrepareFailure = it }
-            runCatching { inputStream.close() }
+            val _ = runCatching { inputStream.close() }
         }
         return prepared
     }
@@ -213,14 +213,14 @@ class AudioPlayer(
                     }
                 }
             if (!committed) {
-                runCatching { preparedRenderer?.close() }
-                runCatching { d.close() }
+                val _ = runCatching { preparedRenderer?.close() }
+                val _ = runCatching { d.close() }
             }
             signalStateChanged()
             committed
         } catch (error: Exception) {
-            runCatching { preparedRenderer?.close() }
-            runCatching { preparedDecoder?.close() }
+            val _ = runCatching { preparedRenderer?.close() }
+            val _ = runCatching { preparedDecoder?.close() }
             synchronized(preparationLock) {
                 if (preparationGeneration == generation) {
                     preparingInputStream = null
@@ -480,6 +480,15 @@ class AudioPlayer(
         signalStateChanged()
     }
 
+    internal fun setOutputWarm(warm: Boolean) {
+        val r = renderer ?: return
+        if (warm) {
+            r.warmOutput()
+        } else if (isPaused) {
+            r.pause()
+        }
+    }
+
     internal fun pauseForHandoff() {
         isPaused = true
         renderer?.pause()
@@ -727,6 +736,8 @@ class AudioPlayer(
         }
     }
 
+    fun queuedOutputMs(): Long = renderer?.queuedOutputMs() ?: 0L
+
     fun isPlaying(): Boolean = isRunning && !isPaused && (renderer?.isPlaying() ?: false)
 
     internal fun reportPlaybackStall(error: Throwable) {
@@ -776,7 +787,7 @@ class AudioPlayer(
                 preparationGeneration++
                 preparingInputStream.also { preparingInputStream = null }
             }
-        runCatching { pendingInput?.close() }
+        val _ = runCatching { pendingInput?.close() }
         val activeSeek =
             synchronized(seekLock) {
                 pendingSeek = null
@@ -815,9 +826,9 @@ class AudioPlayer(
             currentDecoder?.close()
         } else {
             Thread {
-                activeWorkers.forEach { runCatching { it.join() } }
-                runCatching { currentRenderer?.close() }
-                runCatching { currentDecoder?.close() }
+                activeWorkers.forEach { val _ = runCatching { it.join() } }
+                val _ = runCatching { currentRenderer?.close() }
+                val _ = runCatching { currentDecoder?.close() }
             }.apply {
                 name = "AudioCleanup-Thread"
                 isDaemon = true

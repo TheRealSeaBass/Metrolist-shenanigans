@@ -9,6 +9,7 @@ import com.metrolist.shared.playback.AutomixMemory
 import com.metrolist.shared.playback.AutomixPlan
 import com.metrolist.shared.playback.MusicPlayer
 import com.metrolist.shared.playback.MusicQueue
+import com.metrolist.shared.playback.PlaybackCrossfadeSkip
 import com.metrolist.shared.playback.automixRecoveryTempo
 import com.metrolist.shared.playback.fallbackAutomixPlan
 import com.metrolist.shared.playback.logAutomixLateStart
@@ -43,6 +44,10 @@ internal class DesktopQueueTransitions(
     private var crossfadeJob: Job? = null
     var isCrossfading = false
         private set
+    private val crossfadeSkip = MutableStateFlow<PlaybackCrossfadeSkip?>(null)
+
+    @Volatile
+    private var crossfadeProgress = 0f
     private val pendingEofState = MutableStateFlow(false)
     private var pendingEof: Boolean
         get() = pendingEofState.value
@@ -62,6 +67,7 @@ internal class DesktopQueueTransitions(
     private var retiredPlaybackInstanceId: Long? = null
     private val automixMemory = AutomixMemory()
     private var mixing = false
+    private var fading = false
     private val finishMixState = MutableStateFlow(false)
 
     fun trackListening(
@@ -122,6 +128,13 @@ internal class DesktopQueueTransitions(
         if (!isCrossfading || outgoing.id != videoId || originalInstanceId != instanceId) return null
         cancel()
         return outgoing
+    }
+
+    // Skipping during a fade finishes it quickly and keeps the incoming track playing instead of restarting it.
+    fun finishCrossfadeForSkip(): Boolean {
+        if (!isCrossfading || !fading || crossfadeJob?.isActive != true || !player.isPlaying.value || player.nextPlayerFailed) return false
+        crossfadeSkip.compareAndSet(null, PlaybackCrossfadeSkip(crossfadeProgress, System.nanoTime() / 1_000_000L))
+        return true
     }
 
     fun acceptsPlaybackEvent(instanceId: Long): Boolean {
@@ -417,8 +430,11 @@ internal class DesktopQueueTransitions(
         }
         originalSong = player.currentSong.value
         originalInstanceId = player.currentPlaybackInstanceId
+        crossfadeSkip.value = null
+        crossfadeProgress = 0f
         isCrossfading = true
         player.isCrossfading = true
+        fading = true
         video.stopVideo()
         player.setNextVolume(0f)
         if (!player.startNextPlayback(token)) {
@@ -436,21 +452,40 @@ internal class DesktopQueueTransitions(
             val sampledPosition = player.currentPosition.value
             val sampledPlaying = player.isPlaying.value
             progress = maxOf(progress, clock.sample(sampledPosition, player.playbackSpeed.value, sampledPlaying, pendingEof))
+            crossfadeSkip.value?.let { progress = maxOf(progress, it.progress(System.nanoTime() / 1_000_000L, sampledPlaying)) }
+            crossfadeProgress = progress
             if (sampledPlaying || pendingEof) {
                 val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress, Settings.shared.crossfadeCurve)
                 player.setTransitionVolume(outgoingGain * 100f)
                 player.setNextVolume(incomingGain * 100f)
             }
-            if (progress < 1f) {
+            if (progress < 1f && crossfadeSkip.value != null) {
+                // A skip ramps on wall-clock frames, so it finishes even if the outgoing clock stalls.
+                delay(16L)
+            } else if (progress < 1f) {
                 combine(
                     player.currentPosition,
                     player.isPlaying,
                     player.playbackStateChanges,
                     pendingEofState,
-                ) { position, playing, _, eof ->
-                    position != sampledPosition || playing != sampledPlaying || eof || player.nextPlayerFailed
+                    crossfadeSkip,
+                ) { position, playing, _, eof, skip ->
+                    position != sampledPosition || playing != sampledPlaying || eof || skip != null || player.nextPlayerFailed
                 }.first { it }
             }
+        }
+        // Gains apply when PCM is queued, so keep the muted outgoing player until its queued audio has played; pauses hold the wait.
+        var drainMs = player.queuedOutputMs().coerceAtMost(1_000L)
+        var drainTickMs = System.nanoTime() / 1_000_000L
+        while (drainMs > 0 && !pendingEof) {
+            delay(16L)
+            val nowMs = System.nanoTime() / 1_000_000L
+            if (player.isPlaying.value) drainMs -= nowMs - drainTickMs
+            drainTickMs = nowMs
+        }
+        if (!allowed() || !hasCurrentTarget() || !player.isPreloadedNextActive(token) || player.nextPlayerFailed) {
+            abortCrossfade()
+            return
         }
         val promoted =
             player.swapToNext(
@@ -475,17 +510,21 @@ internal class DesktopQueueTransitions(
         player.setTransitionVolume(100f)
         player.setNextVolume(0f)
         player.setCrossfadeSampling(null)
+        crossfadeSkip.value = null
         isCrossfading = false
         player.isCrossfading = false
+        fading = false
         originalSong = null
         originalInstanceId = 0L
         pendingEof = false
     }
 
     private fun resetCrossfade() {
+        crossfadeSkip.value = null
         isCrossfading = false
         player.isCrossfading = false
         mixing = false
+        fading = false
         finishMixState.value = false
         player.clearAutomixOutput()
         player.setCrossfadeSampling(null)

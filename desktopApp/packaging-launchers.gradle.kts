@@ -80,7 +80,22 @@ MimeType=x-scheme-handler/metrolist;x-scheme-handler/metrolist-auth;
 
     doLast {
         val processBuilder =
-            ProcessBuilder(appImageTool.absolutePath, "--appimage-extract-and-run", appDir.absolutePath, outFile.absolutePath)
+            ProcessBuilder(
+                appImageTool.absolutePath,
+                "--appimage-extract-and-run",
+                "--comp",
+                "zstd",
+                "--mksquashfs-opt",
+                "-b",
+                "--mksquashfs-opt",
+                "1048576",
+                "--mksquashfs-opt",
+                "-Xcompression-level",
+                "--mksquashfs-opt",
+                "19",
+                appDir.absolutePath,
+                outFile.absolutePath,
+            )
         processBuilder.environment().remove("SOURCE_DATE_EPOCH")
         val process = processBuilder.inheritIO().start()
 
@@ -197,8 +212,9 @@ export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 export WEBKIT_DISABLE_COMPOSITING_MODE="${WEBKIT_DISABLE_COMPOSITING_MODE:-1}"
 
 # ── Cursor theme / size detection ────────────────────────────────────────────
-# Skip discovery if coreutils timeout is unavailable; never block startup indefinitely.
+# Skip discovery if the tool or coreutils timeout is unavailable; never block startup indefinitely.
 probe_cursor() {
+    command -v "$1" >/dev/null 2>&1 || return 1
     command -v timeout >/dev/null 2>&1 || return 1
     timeout --kill-after=1s 2s "$@" 2>/dev/null
 }
@@ -265,6 +281,34 @@ export METROLIST_JVM_ERROR_FILE
 
 # ── Launch ───────────────────────────────────────────────────────────────────
 DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export METROLIST_DESKTOP_LAUNCHER="$DIR/Metrolist"
+# Supervise Wayland so Java exceptions and native process failures can retry once through XWayland.
+if [ "$has_wayland" = "1" ] && [ "${METROLIST_USE_WAYLAND:-}" != "0" ] &&
+    [ "${METROLIST_USE_WAKEFIELD:-}" != "0" ] &&
+    { [ -n "${DISPLAY:-}" ] || [ -f "${XDG_RUNTIME_DIR:-}/x11-display" ]; }; then
+    attempt_file="$(mktemp "${TMPDIR:-/tmp}/metrolist-wayland.XXXXXX")" || exec "$DIR/Metrolist.bin" "$@"
+    export METROLIST_WAYLAND_SUPERVISOR_PID="$$"
+    export METROLIST_WAYLAND_ATTEMPT_FILE="$attempt_file"
+    trap 'rm -f -- "$attempt_file"' EXIT
+    env --default-signal=INT sh -c 'exec "$@"' metrolist-launch "$DIR/Metrolist.bin" "$@" &
+    child=$!
+    trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 143' TERM
+    trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 130' INT
+    trap 'kill -HUP "$child" 2>/dev/null; wait "$child"; exit 129' HUP
+    wait "$child"
+    status=$?
+    case "$status" in 129|130|137|143) exit "$status" ;; esac
+    if [ "$status" -ne 0 ] && [ -s "$attempt_file" ]; then
+        printf '%s\n' 'Metrolist Wayland failed, retrying with XWayland' >&2
+        export METROLIST_WAYLAND_FALLBACK="${METROLIST_USE_WAYLAND-}"
+        export METROLIST_USE_WAYLAND=0 GDK_BACKEND=x11
+        unset METROLIST_WAYLAND_SUPERVISOR_PID METROLIST_WAYLAND_ATTEMPT_FILE
+        rm -f -- "$attempt_file"
+        trap - EXIT TERM INT HUP
+        exec "$DIR/Metrolist.bin" "$@"
+    fi
+    exit "$status"
+fi
 exec "$DIR/Metrolist.bin" "$@"
                 """.trimIndent(),
         )
