@@ -89,10 +89,16 @@ import platform.AVFAudio.AVAudioSessionInterruptionOptionShouldResume
 import platform.AVFAudio.AVAudioSessionInterruptionTypeBegan
 import platform.AVFAudio.AVAudioSessionInterruptionTypeEnded
 import platform.AVFAudio.AVAudioSessionInterruptionTypeKey
+import platform.AVFAudio.AVAudioSessionPortBluetoothA2DP
+import platform.AVFAudio.AVAudioSessionPortBluetoothHFP
+import platform.AVFAudio.AVAudioSessionPortBluetoothLE
 import platform.AVFAudio.AVAudioSessionPortDescription
 import platform.AVFAudio.AVAudioSessionRouteChangeNotification
+import platform.AVFAudio.AVAudioSessionRouteChangePreviousRouteKey
 import platform.AVFAudio.AVAudioSessionRouteChangeReasonKey
+import platform.AVFAudio.AVAudioSessionRouteChangeReasonNewDeviceAvailable
 import platform.AVFAudio.AVAudioSessionRouteChangeReasonOldDeviceUnavailable
+import platform.AVFAudio.AVAudioSessionRouteDescription
 import platform.AVFAudio.IOBufferDuration
 import platform.AVFAudio.currentRoute
 import platform.AVFAudio.outputVolume
@@ -217,6 +223,7 @@ class MusicPlayer internal constructor(
     internal var playbackCache: IosPlaybackCache? = null
     internal var onRemotePlay: (() -> Boolean)? = null
     internal var onRemotePause: (() -> Boolean)? = null
+    internal var canResumeOnBluetoothConnect: () -> Boolean = { false }
     internal val sabrPreparationFailures = MutableSharedFlow<IosAudioCaptureFailure>(extraBufferCapacity = 8)
     private val playbackCommandEvents = MutableStateFlow(0L)
     internal val playbackCommands = playbackCommandEvents.asStateFlow()
@@ -258,6 +265,8 @@ class MusicPlayer internal constructor(
     private var loadedRangesDirty = true
     private var loadedRanges = emptyList<Pair<Long, Long>>()
     private var uiObserving = false
+    private var sponsorBlockSongId: String? = null
+    private var sponsorBlockSegmentStarts = emptyList<Long>()
     private var isPositionSeekPending = false
     private var volumeObservation: IosKeyValueObservation? = null
     private var stopAfterSongFade = false
@@ -265,6 +274,15 @@ class MusicPlayer internal constructor(
 
     internal fun setUiObserving(observing: Boolean) {
         uiObserving = observing
+        sampleChanges.trySend(Unit)
+    }
+
+    internal fun setSponsorBlockSegmentStarts(
+        songId: String?,
+        starts: List<Long>,
+    ) {
+        sponsorBlockSongId = songId
+        sponsorBlockSegmentStarts = starts
         sampleChanges.trySend(Unit)
     }
 
@@ -300,6 +318,9 @@ class MusicPlayer internal constructor(
         }
     private var wasPlayingBeforeInterruption = false
     private var pendingInterruptionRecovery = false
+    private var audioSessionInterrupted = false
+    private var audioSessionEventGeneration = 0L
+    private var bluetoothOutputs = emptySet<String>()
     private val pauseOnMute = PauseOnMuteController()
     private val itemStateObserverTokens = mutableListOf<NSObjectProtocol>()
     private var endObserverToken: NSObjectProtocol? = null
@@ -321,6 +342,10 @@ class MusicPlayer internal constructor(
     private var didEmitEof = false
     private var pendingEofPlaybackInstanceId: Long? = null
     private var isQueueTransitionPending = false
+    internal val queueTransitionPending: Boolean
+        get() = isQueueTransitionPending
+    internal val crossfadeTransitionPending: Boolean
+        get() = crossfadeStartMs != null || crossfadeAwaitingIncoming || fadingOut != null
     private var resourceReloadGeneration = 0L
     private var isResourceReloadSeekPending = false
     private var audioProcessingReady = true
@@ -776,6 +801,7 @@ class MusicPlayer internal constructor(
                     session.setCategory(AVAudioSessionCategoryPlayback, error = null)
                 }
                 if (activate) {
+                    audioSessionInterrupted = false
                     activateAudioSession()
                     logAudioSession("iOS audio session activated")
                 }
@@ -816,15 +842,19 @@ class MusicPlayer internal constructor(
 
     private fun observeAudioSessionNotifications() {
         val center = NSNotificationCenter.defaultCenter
+        val session = AVAudioSession.sharedInstance()
+        bluetoothOutputs = session.currentRoute.bluetoothOutputIds()
         interruptionObserverToken =
             center.addObserverForName(
                 name = AVAudioSessionInterruptionNotification,
-                `object` = null,
+                `object` = session,
                 queue = NSOperationQueue.mainQueue,
             ) { notification ->
+                audioSessionEventGeneration++
                 val userInfo = notification?.userInfo ?: return@addObserverForName
                 val typeNumber = userInfo[AVAudioSessionInterruptionTypeKey] as? NSNumber ?: return@addObserverForName
                 if (typeNumber.unsignedLongValue == AVAudioSessionInterruptionTypeBegan) {
+                    audioSessionInterrupted = true
                     val pausedPending = onRemotePause?.invoke() == true
                     if (wantsPlayback) {
                         pause()
@@ -834,6 +864,7 @@ class MusicPlayer internal constructor(
                         pendingInterruptionRecovery = true
                     }
                 } else if (typeNumber.unsignedLongValue == AVAudioSessionInterruptionTypeEnded) {
+                    audioSessionInterrupted = false
                     val optionsNumber = userInfo[AVAudioSessionInterruptionOptionKey] as? NSNumber
                     val options = optionsNumber?.unsignedLongValue ?: 0UL
                     val shouldResume = (options and AVAudioSessionInterruptionOptionShouldResume) != 0UL
@@ -850,9 +881,12 @@ class MusicPlayer internal constructor(
         routeChangeObserverToken =
             center.addObserverForName(
                 name = AVAudioSessionRouteChangeNotification,
-                `object` = null,
+                `object` = session,
                 queue = NSOperationQueue.mainQueue,
             ) { notification ->
+                val currentOutputs = session.currentRoute.bluetoothOutputIds()
+                val addedOutputs = currentOutputs - bluetoothOutputs
+                bluetoothOutputs = currentOutputs
                 val userInfo = notification?.userInfo ?: return@addObserverForName
                 val reasonNumber = userInfo[AVAudioSessionRouteChangeReasonKey] as? NSNumber ?: return@addObserverForName
                 logAudioSession("iOS audio route changed", reasonNumber.unsignedLongValue.toString())
@@ -863,8 +897,53 @@ class MusicPlayer internal constructor(
                     if (wantsPlayback) {
                         pause()
                     }
+                } else if (reasonNumber.unsignedLongValue == AVAudioSessionRouteChangeReasonNewDeviceAvailable) {
+                    val previousRoute =
+                        userInfo[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+                            ?: return@addObserverForName
+                    val newOutputs = addedOutputs - previousRoute.bluetoothOutputIds()
+                    if (newOutputs.isNotEmpty()) resumeOnBluetoothConnect(newOutputs)
                 }
             }
+    }
+
+    private fun AVAudioSessionRouteDescription.bluetoothOutputIds(): Set<String> =
+        outputs
+            .filterIsInstance<AVAudioSessionPortDescription>()
+            .filter { output ->
+                output.portType == AVAudioSessionPortBluetoothA2DP ||
+                    output.portType == AVAudioSessionPortBluetoothHFP ||
+                    output.portType == AVAudioSessionPortBluetoothLE
+            }.mapTo(mutableSetOf()) { it.UID }
+
+    private fun canResumeAfterBluetoothConnect(): Boolean =
+        Settings.shared.resumeOnBluetoothConnect && canResumeOnBluetoothConnect() &&
+            !audioSessionInterrupted && !wasPlayingBeforeInterruption && !pendingInterruptionRecovery &&
+            !wantsPlayback && !_isPlaying.value && !isListenTogetherGuest() &&
+            !isQueueTransitionPending && !isResourceReloadSeekPending && !isPositionSeekPending && audioProcessingReady &&
+            !didEmitEof && _loadError.value == null && _currentPlaybackResource.value != null &&
+            _currentSong.value != null && queue.currentItem()?.id == _currentSong.value?.id &&
+            player.currentItem?.status == AVPlayerItemStatusReadyToPlay &&
+            playbackEndMs().let { it <= 0L || currentPositionMs() < it }
+
+    private fun resumeOnBluetoothConnect(outputs: Set<String>) {
+        if (!canResumeAfterBluetoothConnect()) return
+        val eventGeneration = audioSessionEventGeneration
+        val commandGeneration = playbackCommandEvents.value
+        val instanceId = playbackInstanceId
+        val queueState = queue.state.value
+        val resource = _currentPlaybackResource.value
+        scope.launch {
+            if (eventGeneration != audioSessionEventGeneration || commandGeneration != playbackCommandEvents.value ||
+                instanceId != playbackInstanceId || queueState !== queue.state.value || resource !== _currentPlaybackResource.value ||
+                outputs.none { it in AVAudioSession.sharedInstance().currentRoute.bluetoothOutputIds() } ||
+                !canResumeAfterBluetoothConnect()
+            ) {
+                return@launch
+            }
+            Settings.shared.pendingContinuePlayback = false
+            if (onRemotePlay?.invoke() != true) resume()
+        }
     }
 
     fun play(
@@ -1267,6 +1346,7 @@ class MusicPlayer internal constructor(
         playbackCommandEvents.update { it + 1 }
         pauseOnMute.cancelResume()
         if (isQueueTransitionPending) return
+        audioSessionInterrupted = false
         wasPlayingBeforeInterruption = false
         pendingInterruptionRecovery = false
         if (_currentPlaybackResource.value == null || _loadError.value != null) {
@@ -1336,8 +1416,11 @@ class MusicPlayer internal constructor(
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = null
     }
 
-    fun seekTo(position: Long) {
-        playbackCommandEvents.update { it + 1 }
+    fun seekTo(
+        position: Long,
+        publishCommand: Boolean = true,
+    ) {
+        if (publishCommand) playbackCommandEvents.update { it + 1 }
         _currentPosition.value = currentPositionMs()
         sampleChanges.trySend(Unit)
         cancelActiveCrossfade()
@@ -1376,6 +1459,7 @@ class MusicPlayer internal constructor(
             }
         }
         _currentPosition.value = position
+        if (!publishCommand) automaticSeekEvents.update { it + 1 }
         updateNowPlayingInfo()
     }
 
@@ -1702,7 +1786,19 @@ class MusicPlayer internal constructor(
                 null
             }
         val sleepFadeStart = (_duration.value - 60_000L).coerceAtLeast(1L).takeIf { stopAfterSongFade && _duration.value > 0L }
-        val nextBoundary = listOfNotNull(boundary, sleepFadeStart?.takeIf { wantsPlayback && it > positionMs }).minOrNull()
+        val sponsorBlockStart =
+            if (wantsPlayback && sponsorBlockSongId == _currentSong.value?.id) {
+                // Sample inside the segment so millisecond rounding does not miss its start.
+                sponsorBlockSegmentStarts.firstOrNull { it > positionMs }?.plus(1L)
+            } else {
+                null
+            }
+        val nextBoundary =
+            listOfNotNull(
+                boundary,
+                sleepFadeStart?.takeIf { wantsPlayback && it > positionMs },
+                sponsorBlockStart,
+            ).minOrNull()
         playbackObservation?.update(
             intervalMs = if (wantsPlayback) iosPlaybackSampleIntervalMs(uiObserving) else null,
             boundaryMs = nextBoundary,
@@ -2209,6 +2305,7 @@ class MusicPlayer internal constructor(
         interruptionObserverToken = null
         routeChangeObserverToken?.let { NSNotificationCenter.defaultCenter.removeObserver(it) }
         routeChangeObserverToken = null
+        canResumeOnBluetoothConnect = { false }
         player.replaceCurrentItemWithPlayerItem(null)
         playbackCapture = null
         player.pause()

@@ -205,7 +205,9 @@ internal fun SettingsUiRegistryBuilder.registerAppearanceSettings(host: SharedSe
                 ) { settings.libraryGridColumns = it.toInt() }
             }
         }
-        if (host.platform == SettingsPlatform.ANDROID || host.platform == SettingsPlatform.DESKTOP) {
+        if (host.platform == SettingsPlatform.ANDROID || host.platform == SettingsPlatform.DESKTOP ||
+            host.platform == SettingsPlatform.IOS
+        ) {
             val densityChoices =
                 DensityScale.entries.map { scale ->
                     SettingsChoice(
@@ -543,14 +545,12 @@ internal fun SettingsUiRegistryBuilder.registerAppearanceSettings(host: SharedSe
                     description = stringResource(Res.string.appearance_swipe_song_gesture_description),
                     checked = settings.swipeToSong,
                 ) { settings.swipeToSong = it }
-                if (host.platform == SettingsPlatform.ANDROID) {
-                    switch(
-                        id = "swipeToRemoveSong",
-                        title = stringResource(Res.string.appearance_swipe_song_gesture_playlists),
-                        description = stringResource(Res.string.appearance_swipe_song_gesture_playlists_description),
-                        checked = settings.swipeToRemoveSong,
-                    ) { settings.swipeToRemoveSong = it }
-                }
+                switch(
+                    id = "swipeToRemoveSong",
+                    title = stringResource(Res.string.appearance_swipe_song_gesture_playlists),
+                    description = stringResource(Res.string.appearance_swipe_song_gesture_playlists_description),
+                    checked = settings.swipeToRemoveSong,
+                ) { settings.swipeToRemoveSong = it }
                 switch(
                     id = "swipeToRemoveFromQueue",
                     title = stringResource(Res.string.appearance_swipe_song_gesture_queue),
@@ -620,24 +620,12 @@ internal fun SettingsUiRegistryBuilder.registerAppearanceSettings(host: SharedSe
             settings.playerThumbnailStyle.takeIf { style -> thumbnailChoices.any { it.id == style.name } }
                 ?: PlayerThumbnailStyle.COMPACT
         val playerTypeChoices =
-            if (host.platform == SettingsPlatform.DESKTOP) {
-                listOf(
-                    SettingsChoice(PlayerType.MODERN.name, stringResource(Res.string.player_type_modern)),
-                    SettingsChoice(PlayerType.VINTAGE.name, stringResource(Res.string.player_type_vintage)),
-                )
-            } else {
-                listOf(
-                    SettingsChoice(PlayerType.MODERN.name, stringResource(Res.string.player_type_modern)),
-                    SettingsChoice(PlayerType.VINTAGE.name, stringResource(Res.string.player_type_vintage)),
-                    SettingsChoice(PlayerType.CLASSIC.name, stringResource(Res.string.player_type_classic)),
-                )
-            }
-        val selectedPlayerType =
-            if (host.platform == SettingsPlatform.DESKTOP && settings.playerType == PlayerType.CLASSIC) {
-                PlayerType.VINTAGE
-            } else {
-                settings.playerType
-            }
+            listOf(
+                SettingsChoice(PlayerType.MODERN.name, stringResource(Res.string.player_type_modern)),
+                SettingsChoice(PlayerType.VINTAGE.name, stringResource(Res.string.player_type_vintage)),
+                SettingsChoice(PlayerType.CLASSIC.name, stringResource(Res.string.player_type_classic)),
+            )
+        val selectedPlayerType = settings.playerType
         val playerBackgroundChoices =
             buildList {
                 add(SettingsChoice(PlayerBackgroundStyle.BLURRED_ARTWORK.name, stringResource(Res.string.blurred_artwork)))
@@ -680,18 +668,16 @@ internal fun SettingsUiRegistryBuilder.registerAppearanceSettings(host: SharedSe
                     description = stringResource(Res.string.settings_player_control_summary),
                 ) { settings.showPlayerVideoButton = it }
 
-                if (host.platform != SettingsPlatform.DESKTOP) {
-                    choice(
-                        id = "playerThumbnailStyle",
-                        title = stringResource(Res.string.player_thumbnail_style),
-                        valueLabel = thumbnailChoices.first { it.id == selectedThumbnailStyle.name }.label,
-                        choices = thumbnailChoices,
-                        selectedChoiceId = selectedThumbnailStyle.name,
-                        description = stringResource(Res.string.settings_thumbnail_shape_summary),
-                    ) { selected ->
-                        val style = PlayerThumbnailStyle.valueOf(selected)
-                        settings.playerThumbnailStyle = style
-                    }
+                choice(
+                    id = "playerThumbnailStyle",
+                    title = stringResource(Res.string.player_thumbnail_style),
+                    valueLabel = thumbnailChoices.first { it.id == selectedThumbnailStyle.name }.label,
+                    choices = thumbnailChoices,
+                    selectedChoiceId = selectedThumbnailStyle.name,
+                    description = stringResource(Res.string.settings_thumbnail_shape_summary),
+                ) { selected ->
+                    val style = PlayerThumbnailStyle.valueOf(selected)
+                    settings.playerThumbnailStyle = style
                 }
                 choice(
                     id = "playerType",

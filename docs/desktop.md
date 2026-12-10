@@ -24,6 +24,8 @@ The desktop queue caches metadata, row labels and total duration until queue ent
 
 ## Fullscreen player
 
+Player style offers Standard, Vintage and Classic. Classic uses the shared Repeat, Previous, Play/Pause, Next and Like row, Share and More beside the title, and Queue, Sleep timer and Lyrics below the desktop actions. Volume, Shuffle, Cast, video and fullscreen controls keep the desktop action group. Classic follows the same stacked and wide layouts, lyrics transition and artwork setting as the other styles. Its video controls also use the Classic transport row. Listen Together guests keep their playback restrictions and the title's Like action. A saved Classic selection stays selected in settings.
+
 The fullscreen player's exit button restores the previous window placement and closes the expanded player. F and Escape keep the expanded player open when leaving native fullscreen. Artwork and video use the same expanded-player state, so switching between them keeps the window fullscreen. The video controls include a video button to return to artwork.
 
 Windows keeps its native borderless style and placement snapshot separate from Compose's placement. Exit restores the saved style, frame, bounds and maximized state. A window restored in native fullscreen exits to its last normal placement instead of saving fullscreen as the restore target. Fullscreen changes the existing window's style and placement; video does not embed a native surface.
@@ -35,6 +37,8 @@ Windows paints behind the maximized frame insets and applies the theme backgroun
 Windows caption hit testing takes its own snapshot of Compose scene layers and reads their `boundsInWindow` property to locate dialog controls under the caption. Native window callbacks must not use Compose's reusable layer-copy cache, because rendering can traverse that cache at the same time. Popup order, focused-popup blocking and passive popup-source observers keep their existing hit-test behavior. On Windows, open Edit lyrics in normal, expanded-player and fullscreen windows, then close it with the back arrow and Escape. The arrow must close the editor without dragging or maximizing the window.
 
 Connected action groups use the shared Material shapes and spacing, with fixed corners during press and selection. The fullscreen artwork player's action buttons are 40 dp tall, and its transport buttons share one height. Overflow sizing includes minimum touch targets and the gap before the overflow button so the last visible action has the trailing corners. The bottom volume button stays round beside overflow, with a 12 dp gap before the volume segment.
+
+Appearance > Player style > Player thumbnail style offers Compact rounded and Full screen. Compact rounded uses the shared player artwork shape and the selected crop setting. Full screen uses the shared mobile artwork backdrop in the expanded player, with a blurred continuation in stacked layouts and artwork beside the controls in wide layouts. Static stacked artwork supplies the title and artist contrast color from their measured bounds. Lyrics restores the compact cover. Bottom-bar and detached mini-player artwork keep their own compact presentation, and music-video playback keeps its aspect ratio and controls.
 
 ## Keyboard shortcuts
 
