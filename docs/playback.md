@@ -44,6 +44,14 @@ AutoMix is a transition mode of its own on Android and desktop. Once a song has 
 
 On Android, `MusicService.seekTo` cancels an active crossfade and leaves an unstarted preload queued. Seeking forward or pressing Next during an AutoMix instead finishes it within 400 ms and moves on to the incoming song, on desktop too, and a song prepared for a mix that Next starts early plays at its own tempo. A ready preload is discarded before EOF or crossfade handoff if its requested audio/video mode no longer matches the current settings.
 
+## Bluetooth resume
+
+Android and iOS share the disabled-by-default **Resume on Bluetooth connect** preference. On iOS, a new Bluetooth A2DP, HFP or LE output must become the active audio route while a prepared local queue is paused. Existing outputs at player startup, wired headphones, speakers, input-only devices and route overrides do not trigger playback. Detection reads the current route without activating the audio session or selecting an output.
+
+An interruption, route change, queue change, playback command or resource replacement cancels a queued resume. Unprepared, failed and ended items, pending playback or video requests, Listen Together guests and remote playback owners cannot resume through this setting. The iOS controller's `isLocalPlaybackOwner` check must include pending and active Cast or Device Connect ownership when those integrations are bound.
+
+On a real iPhone or iPad, verify the preference off and on with a paused prepared queue. Connect, disconnect and reconnect Bluetooth audio, start the app with it already connected, and switch between Bluetooth, wired headphones and speakers. Repeat during an interruption and while issuing Pause, changing tracks or leaving a Listen Together room. A restored queue without a prepared item must remain paused. Verify remote ownership with Cast and Device Connect after integration.
+
 ## Seek diagnostics
 
 Export the playback log immediately after a jump. Android's 500-event buffer records `Android seek requested.` separately from `Android native position discontinuity.`. Compare source, player ID, queue request and playback instance with preparation and recovery events.
@@ -57,6 +65,8 @@ Separate-player next-track preloads that share the current session are skipped w
 Seek-bar release requires a changed value and the same song and duration as the gesture. Track/duration changes cancel pending gestures. Unknown-duration and live tracks cannot use the shared scrubber.
 
 ## SponsorBlock
+
+Android, desktop and iOS can skip promotional segments in podcast episodes when enabled in Playback settings. iOS schedules AVPlayer boundaries at segment starts so short segments can also be skipped in the background. Turning the setting off, changing the podcast or closing the playback scope cancels observation and clears those boundaries. Listen Together guests do not skip independently; hosts send their skip position to the room. Skip notices use the app's selected language.
 
 The shared observer sends a four-character SHA-256 prefix to the [SponsorBlock API](https://wiki.sponsor.ajay.app/w/API_Docs#GET_/api/skipSegments/:sha256HashPrefix) and matches video IDs locally. Invalid ranges and non-skip actions are ignored. Network failure does not interrupt playback. [SponsorBlock data](https://sponsor.ajay.app/) uses [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
 
