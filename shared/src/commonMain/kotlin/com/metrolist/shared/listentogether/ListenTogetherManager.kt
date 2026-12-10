@@ -108,9 +108,14 @@ import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 import com.metrolist.shared.listentogether.toSongItem as trackInfoToSongItem
 
+private fun defaultListenTogetherReconnectDelayMillis(attempt: Int): Long {
+    val base = (1_000L shl minOf(attempt - 1, 6)).coerceAtMost(60_000L)
+    return base + Random.nextLong((base / 5).coerceAtLeast(1L))
+}
+
 class ListenTogetherManager(
     private val callerScope: CoroutineScope,
-    private val httpClient: HttpClient,
+    private val httpClientProvider: () -> HttpClient,
     private val playback: ListenTogetherPlayback,
     private val resolver: ListenTogetherTrackResolver,
     private val monotonicClockMs: () -> Long,
@@ -119,13 +124,40 @@ class ListenTogetherManager(
     private val presentationText: ListenTogetherPresentationText = ListenTogetherPresentationText { it.name },
     private val logger: ListenTogetherLogger = ListenTogetherLogger { _, _ -> },
     private val sessionPersistenceEnabled: Boolean = true,
-    private val reconnectDelayMillis: (attempt: Int) -> Long = { attempt ->
-        val base = (1_000L shl minOf(attempt - 1, 6)).coerceAtMost(60_000L)
-        base + Random.nextLong((base / 5).coerceAtLeast(1L))
-    },
+    private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultListenTogetherReconnectDelayMillis,
     private val roomRequestTimeoutMs: Long = ROOM_REQUEST_TIMEOUT_MS,
     private val codecDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
+    constructor(
+        callerScope: CoroutineScope,
+        httpClient: HttpClient,
+        playback: ListenTogetherPlayback,
+        resolver: ListenTogetherTrackResolver,
+        monotonicClockMs: () -> Long,
+        wallClockMs: () -> Long,
+        timestampFormatter: (Long) -> String,
+        presentationText: ListenTogetherPresentationText = ListenTogetherPresentationText { it.name },
+        logger: ListenTogetherLogger = ListenTogetherLogger { _, _ -> },
+        sessionPersistenceEnabled: Boolean = true,
+        reconnectDelayMillis: (attempt: Int) -> Long = ::defaultListenTogetherReconnectDelayMillis,
+        roomRequestTimeoutMs: Long = ROOM_REQUEST_TIMEOUT_MS,
+        codecDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    ) : this(
+        callerScope = callerScope,
+        httpClientProvider = { httpClient },
+        playback = playback,
+        resolver = resolver,
+        monotonicClockMs = monotonicClockMs,
+        wallClockMs = wallClockMs,
+        timestampFormatter = timestampFormatter,
+        presentationText = presentationText,
+        logger = logger,
+        sessionPersistenceEnabled = sessionPersistenceEnabled,
+        reconnectDelayMillis = reconnectDelayMillis,
+        roomRequestTimeoutMs = roomRequestTimeoutMs,
+        codecDispatcher = codecDispatcher,
+    )
+
     private companion object {
         const val DEFAULT_SERVER_URL = "wss://metroserverx.meowery.eu/ws"
         const val MAX_RECONNECT_ATTEMPTS = 15
@@ -417,7 +449,7 @@ class ListenTogetherManager(
 
     fun connect() {
         if (!Settings.shared.listenTogetherEnabled || !playbackParticipationAllowed || closed || connectJob?.isActive == true ||
-            socket != null
+            socket != null || (!hasPendingRoomRequest && !hasPersistedSession && !_isInRoom.value)
         ) {
             return
         }
@@ -434,7 +466,7 @@ class ListenTogetherManager(
                 var transport: DefaultClientWebSocketSession? = null
                 try {
                     if (!Settings.shared.listenTogetherEnabled) return@launch
-                    val session = httpClient.webSocketSession { url(_serverUrl.value) }
+                    val session = httpClientProvider().webSocketSession { url(_serverUrl.value) }
                     transport = session
                     if (!Settings.shared.listenTogetherEnabled || closed || generation != connectionGeneration) {
                         session.close()
@@ -559,6 +591,14 @@ class ListenTogetherManager(
     fun cancelJoinRequest() {
         synchronized(participationLock) {
             if (!_joinRequestPending.value || _isInRoom.value) return
+            clearRoomRequest()
+            disconnectIfIdle()
+        }
+    }
+
+    private fun disconnectIfIdle() {
+        synchronized(participationLock) {
+            if (_isInRoom.value || hasPendingRoomRequest) return
             val session = socket
             val connection = connectJob
             ++connectionGeneration
@@ -568,7 +608,6 @@ class ListenTogetherManager(
             reconnectJob = null
             pingJob?.cancel()
             pingJob = null
-            clearRoomRequest()
             reconnectAttempts = 0
             _connectionState.value = ListenTogetherConnectionState.DISCONNECTED
             session?.cancel()
@@ -781,7 +820,6 @@ class ListenTogetherManager(
         if (!isAllowedListenTogetherServerUrl(normalized)) return
         synchronized(participationLock) {
             if (closed || normalized == _serverUrl.value) return
-            val reconnect = socket != null || connectJob?.isActive == true || hasActiveOrPendingRoom
             val session = socket
             val connection = connectJob
             ++connectionGeneration
@@ -799,7 +837,6 @@ class ListenTogetherManager(
             Settings.shared.listenTogetherServerUrl = normalized
             session?.cancel()
             connection?.cancel()
-            if (reconnect) connect()
         }
     }
 
@@ -889,7 +926,7 @@ class ListenTogetherManager(
         ++connectionGeneration
         cleanupRoom(clearSession = false)
         _connectionState.value = ListenTogetherConnectionState.DISCONNECTED
-        runCatching { session?.cancel() }
+        val _ = runCatching { session?.cancel() }
         outgoing.close()
         managerJob.cancel()
         if (restorePlaybackSpeed) {
@@ -1403,6 +1440,7 @@ class ListenTogetherManager(
             MessageTypes.JOIN_REJECTED -> {
                 if (claimRoomRequest()) {
                     emitFailure(ListenTogetherText.JOIN_REJECTED, (payload as? JoinRejectedPayload)?.reason)
+                    disconnectIfIdle()
                 }
             }
 
@@ -1521,6 +1559,7 @@ class ListenTogetherManager(
                     session?.cancel()
                     connectJob?.cancel()
                 } else {
+                    val failedRoomRequest = hasPendingRoomRequest
                     if (
                         error.code == "user_not_found" ||
                         error.code == "session_not_found" ||
@@ -1536,6 +1575,12 @@ class ListenTogetherManager(
                     }
                     val key = if (error.code == "queue_too_large") ListenTogetherText.QUEUE_TOO_LARGE else ListenTogetherText.SERVER_ERROR
                     emitFailure(key, error.message)
+                    if (failedRoomRequest || !hasPersistedSession) {
+                        disconnectIfIdle()
+                    } else if (!_roomAuthenticated.value) {
+                        socket?.cancel()
+                        connectJob?.cancel()
+                    }
                 }
             }
 
@@ -1553,9 +1598,10 @@ class ListenTogetherManager(
                     clearRoomRequest()
                     _connectionState.value = ListenTogetherConnectionState.ERROR
                     emitFailure(ListenTogetherText.CONNECTION_FAILED)
-                    runCatching {
-                        session?.close(CloseReason(CloseReason.Codes.PROTOCOL_ERROR, "Protobuf support required"))
-                    }
+                    val _ =
+                        runCatching {
+                            session?.close(CloseReason(CloseReason.Codes.PROTOCOL_ERROR, "Protobuf support required"))
+                        }
                 }
             }
         }
@@ -2450,6 +2496,7 @@ class ListenTogetherManager(
             }
         }
         if (clearSession && sessionPersistenceEnabled) Settings.shared.listenTogetherDesktopSession = ""
+        if (clearSession) disconnectIfIdle()
     }
 
     private fun clearRoomRequest() {

@@ -47,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -58,6 +59,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.loading
+import com.metrolist.shared.settings.PlayerBackgroundStyle
+import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.LocalIsTv
 import com.metrolist.shared.ui.haptics.rememberMetrolistHaptics
 import com.metrolist.shared.ui.icons.MetrolistIcons
@@ -237,6 +240,9 @@ fun VintageClassicActionButtons(
     showExpandButton: Boolean = true,
 ) {
     val isTv = LocalIsTv.current
+    val adaptive = usesAdaptiveMonochromePlayerControls()
+    val actionButtonColor = if (adaptive) adaptivePlayerControlContainerColor() else MaterialTheme.colorScheme.primary
+    val actionContentColor = if (adaptive) adaptivePlayerControlContentColor() else MaterialTheme.colorScheme.onPrimary
     Row(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -249,8 +255,8 @@ fun VintageClassicActionButtons(
                         icon = if (isLyricsExpanded) MetrolistIcons.Default.FullscreenExit else MetrolistIcons.Default.Fullscreen,
                         description = if (isLyricsExpanded) collapseDescription else expandDescription,
                         onClick = onToggleLyricsExpanded,
-                        buttonColor = buttonColor,
-                        onButtonColor = onButtonColor,
+                        buttonColor = if (adaptive) actionButtonColor else buttonColor,
+                        onButtonColor = if (adaptive) actionContentColor else onButtonColor,
                     )
                 }
             } else if (!isTv) {
@@ -258,8 +264,8 @@ fun VintageClassicActionButtons(
                     icon = MetrolistIcons.Default.Share,
                     description = shareDescription,
                     onClick = onShareClick,
-                    buttonColor = buttonColor,
-                    onButtonColor = onButtonColor,
+                    buttonColor = actionButtonColor,
+                    onButtonColor = actionContentColor,
                 )
             }
         }
@@ -269,8 +275,8 @@ fun VintageClassicActionButtons(
                 icon = MetrolistIcons.Default.MoreHoriz,
                 description = if (showLyrics) moreLyricsDescription else moreDescription,
                 onClick = if (showLyrics) onShowLyricsMenu else onShowPlayerMenu,
-                buttonColor = buttonColor,
-                onButtonColor = onButtonColor,
+                buttonColor = actionButtonColor,
+                onButtonColor = actionContentColor,
             )
         }
     }
@@ -327,7 +333,8 @@ fun VintageClassicBottomBar(
     onSleepTimerClick: (() -> Unit)?,
     sleepTimerDescription: String,
     onLyricsClick: () -> Unit,
-    contentColor: Color,
+    iconColor: Color,
+    labelColor: Color,
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 30.dp,
     verticalPadding: Dp = 12.dp,
@@ -383,7 +390,8 @@ fun VintageClassicBottomBar(
                 label = queueText,
                 showLabel = spec.showLabels,
                 spec = spec,
-                contentColor = contentColor,
+                iconColor = iconColor,
+                labelColor = labelColor,
                 onClick = onQueueClick,
             )
             if (onSleepTimerClick != null) {
@@ -392,7 +400,8 @@ fun VintageClassicBottomBar(
                     label = sleepLabel,
                     showLabel = spec.showLabels || sleepTimerActive,
                     spec = spec,
-                    contentColor = contentColor,
+                    iconColor = iconColor,
+                    labelColor = labelColor,
                     onClick = onSleepTimerClick,
                     modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = sleepTimerDescription },
                 )
@@ -402,7 +411,8 @@ fun VintageClassicBottomBar(
                 label = lyricsText,
                 showLabel = spec.showLabels,
                 spec = spec,
-                contentColor = contentColor,
+                iconColor = iconColor,
+                labelColor = labelColor,
                 onClick = onLyricsClick,
             )
         }
@@ -415,7 +425,8 @@ private fun VintageBottomBarItem(
     label: String,
     showLabel: Boolean,
     spec: VintageBottomBarSpec,
-    contentColor: Color,
+    iconColor: Color,
+    labelColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -424,8 +435,8 @@ private fun VintageBottomBarItem(
             onClick = onClick,
             colors =
                 ButtonDefaults.textButtonColors(
-                    contentColor = contentColor,
-                    disabledContentColor = contentColor.copy(alpha = 0.38f),
+                    contentColor = labelColor,
+                    disabledContentColor = labelColor.copy(alpha = 0.38f),
                 ),
             contentPadding =
                 PaddingValues(
@@ -435,7 +446,12 @@ private fun VintageBottomBarItem(
             modifier = modifier.tvFocusHighlight(CircleShape),
             shapes = ButtonDefaults.shapes(),
         ) {
-            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(VintageBottomBarIconSize))
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconColor,
+                modifier = Modifier.size(VintageBottomBarIconSize),
+            )
             Spacer(modifier = Modifier.width(if (spec.showLabels) spec.iconGap else 4.dp))
             Text(
                 text = label,
@@ -450,8 +466,8 @@ private fun VintageBottomBarItem(
             onClick = onClick,
             colors =
                 IconButtonDefaults.iconButtonColors(
-                    contentColor = contentColor,
-                    disabledContentColor = contentColor.copy(alpha = 0.38f),
+                    contentColor = iconColor,
+                    disabledContentColor = iconColor.copy(alpha = 0.38f),
                 ),
             modifier = modifier.tvFocusHighlight(CircleShape),
             shapes = IconButtonDefaults.shapes(),
@@ -468,17 +484,64 @@ fun VintageAudioVideoModeSwitcher(
     videoDescription: String,
     isVideoActive: Boolean,
     isResolving: Boolean,
+    darkBackdrop: Boolean = false,
     onSongClick: () -> Unit,
     onVideoClick: () -> Unit,
     modifier: Modifier = Modifier,
+    containerColor: Color? = null,
+    contentColor: Color? = null,
 ) {
     val capsuleShape = RoundedCornerShape(50)
-    val trackColor = playerInactiveControlContainerColor()
-    val selectedColor = MaterialTheme.colorScheme.primary
-    val selectedIconColor = MaterialTheme.colorScheme.onPrimary
+    val isLightAppTheme = isLightPlayerAppTheme()
+    val monochromeControls = Settings.shared.monochromePlayerControls
+    val adaptive = usesAdaptiveMonochromePlayerControls()
+    val trackColor =
+        containerColor ?: if (adaptive) {
+            adaptivePlayerControlContainerColor()
+        } else if (darkBackdrop) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            classicPlayerControlContainerColor()
+        }
+    val iconColor =
+        contentColor ?: if (adaptive) {
+            adaptivePlayerControlContentColor()
+        } else if (darkBackdrop) {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        } else {
+            classicPlayerControlContentColor()
+        }
+    val lightSolidBackground =
+        monochromeControls &&
+            isLightAppTheme &&
+            !darkBackdrop &&
+            Settings.shared.playerBackgroundStyle == PlayerBackgroundStyle.SOLID
+    val selectedColor =
+        if (adaptive) {
+            Color.White
+        } else if (lightSolidBackground) {
+            Color.Black
+        } else if (monochromeControls && isLightAppTheme && !darkBackdrop) {
+            Color.White
+        } else {
+            MaterialTheme.colorScheme.primary
+        }
+    val selectedIconColor =
+        if (adaptive) {
+            Color.Black
+        } else if (lightSolidBackground) {
+            Color.White
+        } else if (monochromeControls && isLightAppTheme && !darkBackdrop) {
+            Color.Black
+        } else {
+            MaterialTheme.colorScheme.onPrimary
+        }
+    val blendModifier =
+        if (monochromeControls && isLightAppTheme && !darkBackdrop) Modifier else Modifier.playerControlBlend()
     Row(
         modifier =
             modifier
+                .then(blendModifier)
                 .width(96.dp)
                 .height(36.dp)
                 .clip(capsuleShape)
@@ -492,7 +555,7 @@ fun VintageAudioVideoModeSwitcher(
             description = songDescription,
             icon = if (isVideoActive) MetrolistIcons.Outlined.Headphones else MetrolistIcons.Filled.Headphones,
             showProgress = isResolving && isVideoActive,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            contentColor = iconColor,
             selectedContentColor = selectedIconColor,
             selectedColor = selectedColor,
             modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -504,7 +567,7 @@ fun VintageAudioVideoModeSwitcher(
             description = videoDescription,
             icon = if (isVideoActive) MetrolistIcons.Filled.SmartDisplay else MetrolistIcons.Outlined.SmartDisplay,
             showProgress = isResolving && !isVideoActive,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            contentColor = iconColor,
             selectedContentColor = selectedIconColor,
             selectedColor = selectedColor,
             modifier = Modifier.weight(1f).fillMaxHeight(),

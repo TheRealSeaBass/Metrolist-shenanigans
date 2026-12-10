@@ -2,7 +2,6 @@ package com.metrolist.shared.playback
 
 import androidx.compose.runtime.snapshotFlow
 import com.metrolist.innertubex.sabr.ExperimentalSabrApi
-import com.metrolist.innertubex.sabr.SabrVideoStream
 import com.metrolist.innertubex.sabr.findSabrProtocolException
 import com.metrolist.shared.deviceconnect.DcLocalPlaybackState
 import com.metrolist.shared.deviceconnect.DeviceConnectControllerClock
@@ -15,6 +14,7 @@ import com.metrolist.shared.playback.ffmpeg.AudioDecoder
 import com.metrolist.shared.playback.ffmpeg.AudioPlayer
 import com.metrolist.shared.playback.ffmpeg.AudioPlayerFailureSource
 import com.metrolist.shared.playback.ffmpeg.AudioRenderer
+import com.metrolist.shared.playback.ffmpeg.CapturedPlaybackStream
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.ffmpeg.Frame
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
@@ -36,6 +36,7 @@ import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import com.metrolist.shared.youtube.playback.sabrAudioPlaybackChunks
+import com.metrolist.shared.youtube.playback.sabrVideoPlaybackChunks
 import com.metrolist.shared.youtube.playback.toPlaybackLogDetails
 import com.metrolist.shared.youtube.playback.withClientPlaybackNonce
 import kotlinx.coroutines.CancellationException
@@ -78,6 +79,7 @@ import kotlin.time.TimeSource
 @OptIn(ExperimentalSabrApi::class)
 class MusicPlayer(
     private val playbackCacheCapture: (PlaybackResource) -> DirectPlaybackCache.Capture? = { null },
+    private val playbackCompleteStream: (PlaybackResource) -> CapturedPlaybackStream? = { null },
     private val mediaHttpClient: OkHttpClient = directMediaHttpClient,
     private val rendererFactory: (Int, Int, Any?) -> AudioRenderer = ::AudioRenderer,
 ) {
@@ -154,6 +156,9 @@ class MusicPlayer(
     private var nextPlayer: AudioPlayer? = null
     private var currentTrackTempo = 1f
     private var nextTempo = 1f
+
+    // Renewal candidates waiting to take over; pause() and resume() stop and pre-start their output under playerLock.
+    private val warmingCandidates = mutableSetOf<AudioPlayer>()
     private var primaryVideoId: String? = null
     private var nextVideoId: String? = null
     private var nextPlaybackResource: PlaybackResource? = null
@@ -968,6 +973,10 @@ class MusicPlayer(
                             if (!candidate.seekToAwait(targetPositionMs, RECOVERY_SEEK_TIMEOUT_MS) || !candidate.prebuffer()) {
                                 return@withTimeoutOrNull false
                             }
+                            synchronized(playerLock) {
+                                warmingCandidates += candidate
+                                candidate.setOutputWarm(advancing())
+                            }
                             var lastPositionMs = source.getCurrentPosition()
                             var lastProgress = TimeSource.Monotonic.markNow()
                             while (shouldCommit() && playing == advancing() && lastPositionMs < targetPositionMs - 20L) {
@@ -1051,7 +1060,8 @@ class MusicPlayer(
                     primaryVideoId = preparedResource.videoId
                     currentPendingTransitionId = 0L
                     if (replaceCurrentQueueItem) queue.replaceCurrent(song)
-                    if (resumeCommittedPlayback && interruptedSource != null) candidate.resume()
+                    warmingCandidates -= candidate
+                    if (resumeCommittedPlayback && interruptedSource != null) candidate.resume() else candidate.setOutputWarm(false)
                     if (recoveryPlaybackInstanceId != null) {
                         recoveryReportingFloor =
                             RecoveryReportingFloor(
@@ -1092,6 +1102,7 @@ class MusicPlayer(
                 synchronized(playerLock) {
                     recoveryStates.remove(candidate)
                     activeDirectRenewals.remove(candidate)
+                    warmingCandidates -= candidate
                     // A cancelled attempt leaves its resolved fallbacks for the next attempt on the failed player.
                     retainOnFailedPlayer(takeFallbacks())
                 }
@@ -1158,7 +1169,8 @@ class MusicPlayer(
         synchronized(playerLock) {
             if (pendingPlaybackIntent != null) pendingPlaybackIntent = false
             audioPlayer.pause()
-            if (isCrossfading) nextPlayer?.pause()
+            if (isCrossfading) nextPlayer?.pause() else nextPlayer?.setOutputWarm(false)
+            warmingCandidates.forEach { it.setOutputWarm(false) }
         }
     }
 
@@ -1173,7 +1185,8 @@ class MusicPlayer(
         synchronized(playerLock) {
             if (pendingPlaybackIntent != null) pendingPlaybackIntent = true
             audioPlayer.resume()
-            if (isCrossfading && !nextStartsPaused) nextPlayer?.resume()
+            if (isCrossfading && !nextStartsPaused) nextPlayer?.resume() else nextPlayer?.setOutputWarm(true)
+            warmingCandidates.forEach { it.setOutputWarm(true) }
         }
     }
 
@@ -1199,6 +1212,7 @@ class MusicPlayer(
             activeAudioIsLocal = false
             pendingPlaybackIntent = if (replacementSong != null) pendingPlaybackIntent ?: audioPlayer.wantsPlayback else null
             audioPlayer.closeAsync()
+            warmingCandidates.forEach { it.setOutputWarm(false) }
             _loadError.value = null
             _loadFailure.value = null
             _currentPosition.value = 0L
@@ -1468,6 +1482,12 @@ class MusicPlayer(
             preferredDevice = device
             audioPlayer.setPreferredDevice(device)
             nextPlayer?.setPreferredDevice(device)
+            warmingCandidates.forEach { it.setPreferredDevice(device) }
+            // The device switch reopens idle streams stopped.
+            if (audioPlayer.wantsPlayback) {
+                nextPlayer?.setOutputWarm(true)
+                warmingCandidates.forEach { it.setOutputWarm(true) }
+            }
         }
     }
 
@@ -1575,7 +1595,11 @@ class MusicPlayer(
                     ) {
                         null
                     } else {
-                        if (!startPaused && audioPlayer.wantsPlayback) preloadPlayer.resume()
+                        if (!startPaused && audioPlayer.wantsPlayback) {
+                            preloadPlayer.resume()
+                        } else {
+                            preloadPlayer.setOutputWarm(audioPlayer.wantsPlayback)
+                        }
                         PlaybackPreloadToken(generation, nextPlaybackInstanceId, resource.videoId)
                     }
                 }
@@ -1623,6 +1647,8 @@ class MusicPlayer(
         }
         player.close()
     }
+
+    fun queuedOutputMs(): Long = synchronized(playerLock) { audioPlayer }.queuedOutputMs()
 
     fun setNextVolume(level: Float) {
         synchronized(playerLock) {
@@ -1808,7 +1834,7 @@ class MusicPlayer(
             _bufferedPosition.value = next.getBufferedPositionMs()
             _duration.value = next.getDuration()
             previousPlayer.closeAsync()
-            if (resumePromotedPlayer) next.resume()
+            if (resumePromotedPlayer) next.resume() else next.setOutputWarm(false)
             _isPlaying.value = resumePromotedPlayer || next.isPlaying()
         }
         isCrossfading = initialTransitionGain < 1f
@@ -2291,7 +2317,9 @@ class MusicPlayer(
             pendingRecoveryResources.remove(this)
             activeDirectRenewals.remove(this)
         }
-        return resource.sabrInputStream()?.let { input ->
+        return playbackCompleteStream(resource)?.let { input ->
+            prepareStream(input, resource.maximumDirectInputSize(), startPaused)
+        } ?: resource.sabrInputStream()?.let { input ->
             prepareStream(input, resource.maximumSabrInputSize(), startPaused)
         } ?: resource.httpRangeInputStream(song, this, state)?.let { input ->
             prepareStream(input, resource.maximumDirectInputSize(), startPaused)
@@ -2493,14 +2521,17 @@ class MusicPlayer(
         return SabrInputStream(
             mediaSize = bootstrap.selectedVideoContentLengthBytes ?: resource.videoContentLengthBytes,
             streamFactory = { initialPlayerTimeMs, playbackPositionMs ->
-                SabrVideoStream(
+                sabrVideoPlaybackChunks(
                     httpClient = GlobalYouTube.client,
                     bootstrap = bootstrap,
                     playbackPositionMs = playbackPositionMs,
                     initialPlayerTimeMs = initialPlayerTimeMs,
                     logger = MetrolistInnerTubeLogger,
-                ).chunks()
+                    tokenSupplier = resource.sabrTokenSupplier,
+                    onAttestationPending = resource.onSabrAttestationPending,
+                )
             },
+            seekPrerollMs = SabrInputStream.VIDEO_SEEK_PREROLL_MS,
         )
     }
 
@@ -2552,7 +2583,7 @@ class MusicPlayer(
     companion object {
         private const val STALL_INDICATOR_MS = 1_000L
         private const val DEFAULT_HTTP_RANGE_CHUNK_BYTES = 1_048_576L
-        private const val HTTP_AUDIO_READ_AHEAD_CHUNK_BYTES = 131_072L
+        private const val HTTP_AUDIO_READ_AHEAD_CHUNK_BYTES = 524_288L
         private const val RELEASE_STATS_TIMEOUT_MS = 1_000L
         private const val RECOVERY_SEEK_TIMEOUT_MS = 15_000L
     }

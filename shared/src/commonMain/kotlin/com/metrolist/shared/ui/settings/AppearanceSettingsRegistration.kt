@@ -106,7 +106,6 @@ internal fun SettingsUiRegistryBuilder.registerAppearanceSettings(host: SharedSe
                     action(
                         id = "appIcon",
                         title = stringResource(Res.string.appearance_app_icon),
-                        description = stringResource(Res.string.appearance_app_icon_credit),
                         valueLabel = selectedIconLabel,
                         choices = appIconChoices,
                         onClick = onAppIconClick,
@@ -705,7 +704,9 @@ internal fun SettingsUiRegistryBuilder.registerAppearanceSettings(host: SharedSe
                 ) {
                     val type = PlayerType.valueOf(it)
                     settings.playerType = type
-                    if (type == PlayerType.CLASSIC) settings.monochromePlayerControls = true
+                    if (type == PlayerType.CLASSIC) {
+                        settings.monochromePlayerControls = true
+                    }
                 }
                 // The desktop player has its own layout.
                 if (host.platform != SettingsPlatform.DESKTOP) {

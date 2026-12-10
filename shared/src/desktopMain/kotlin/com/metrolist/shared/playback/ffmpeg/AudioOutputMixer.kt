@@ -7,13 +7,11 @@ import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import javax.sound.sampled.AudioFormat
-import javax.sound.sampled.FloatControl
 import javax.sound.sampled.LineUnavailableException
 import kotlin.concurrent.withLock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.tanh
@@ -30,6 +28,9 @@ internal interface MixedLine {
 
     /** Runs the current fade to its end within [withinMs] from where it is now, and stops holding this line back. */
     fun finishFade(withinMs: Long)
+
+    /** Whether the shared output this line is mixed into is a PipeWire stream. */
+    val feedsPipeWire: Boolean
 }
 
 /**
@@ -408,30 +409,17 @@ class AudioOutputMixer internal constructor(
         }
     }
 
-    private inner class GainControl(
-        private val voice: Voice,
-    ) : FloatControl(Type.MASTER_GAIN, MIN_GAIN_DB, 0f, 0.01f, -1, 0f, "dB") {
-        override fun setValue(newValue: Float) {
-            super.setValue(newValue)
-            val gain = if (newValue <= MIN_GAIN_DB) 0f else 10f.pow(newValue / 20f)
-            lock.withLock { voice.targetGain = gain }
-        }
-    }
-
     private inner class Voice(
         private val capacity: Int,
     ) : AudioSink,
         MixedLine {
         private val ring = ByteArray(capacity)
-        private val gainControl = GainControl(this)
         private var readIndex = 0
         private var writeIndex = 0
         private var bufferedBytes = 0
         private var consumedFrames = 0L
-        private var appliedGain = 1f
         private var open = true
         var started = false
-        var targetGain = 1f
         var lastMixedOffset = 0
         var lastMixedFrames = 0
         var heldUntil: Long? = null
@@ -458,8 +446,6 @@ class AudioOutputMixer internal constructor(
             frames: Int,
             firstMixerFrame: Long,
         ) {
-            val from = appliedGain
-            val to = targetGain
             val fade = fade
             val filter =
                 fade?.let {
@@ -467,12 +453,11 @@ class AudioOutputMixer internal constructor(
                 }
             var index = offset * channels
             for (frame in 0 until frames) {
-                val ramp = if (from == to) to else from + (to - from) * (frame + 1) / frames
-                var gain = ramp
+                var gain = 1f
                 if (fade != null) {
                     val progress = fade.progress(firstMixerFrame + frame)
                     if (frame % LOW_CUT_UPDATE_FRAMES == 0) filter?.setCutoff(automixLowCutHz(progress, fade.fadeIn))
-                    gain = ramp * fade.gainAt(progress)
+                    gain = fade.gainAt(progress)
                 }
                 for (channel in 0 until channels) {
                     val low = ring[readIndex].toInt() and 0xFF
@@ -484,7 +469,6 @@ class AudioOutputMixer internal constructor(
                     if (readIndex == capacity) readIndex = 0
                 }
             }
-            appliedGain = to
             bufferedBytes -= frames * frameSize
             consumedFrames += frames
             lastMixedOffset = offset
@@ -492,6 +476,8 @@ class AudioOutputMixer internal constructor(
         }
 
         override fun mixerFrameOf(lineFrame: Long): Long = lock.withLock { writtenFrames + lineFrame - consumedFrames }
+
+        override val feedsPipeWire get() = lock.withLock { line is PipeWireAudioSink }
 
         override fun holdUntil(mixerFrame: Long?) {
             lock.withLock {
@@ -540,8 +526,6 @@ class AudioOutputMixer internal constructor(
         override fun available(): Int = lock.withLock { if (open) freeBytesLocked() else 0 }
 
         override val bufferSize get() = capacity
-
-        override val masterGainControl: FloatControl get() = gainControl
 
         override fun start() {
             lock.withLock {
@@ -600,7 +584,6 @@ class AudioOutputMixer internal constructor(
     }
 
     companion object {
-        private const val MIN_GAIN_DB = -80f
         private val OUTPUT_STALL_NANOS = TimeUnit.SECONDS.toNanos(5)
         private const val LOW_CUT_UPDATE_FRAMES = 32
         private const val FULL_SCALE = 32_767f
