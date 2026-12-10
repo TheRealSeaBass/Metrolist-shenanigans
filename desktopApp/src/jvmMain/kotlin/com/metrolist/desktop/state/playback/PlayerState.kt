@@ -3808,7 +3808,11 @@ object PlayerState {
             return
         }
         // Next during an AutoMix moves on to the song already coming in; during a crossfade it finishes the fade quickly.
-        if (!fromEOF && !fromFailure && !castManager.state.value.isConnected && (transitions.finishMix() || transitions.finishCrossfadeForSkip())) return
+        if (!fromEOF && !fromFailure && !castManager.state.value.isConnected &&
+            (transitions.finishMix() || transitions.finishCrossfadeForSkip())
+        ) {
+            return
+        }
 
         val startPlaying =
             if (fromEOF || fromFailure || fromListenTogether || fromRemoteControl || castManager.state.value.isConnected) {
