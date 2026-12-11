@@ -344,6 +344,21 @@ interface SongDao {
     suspend fun getSongsByIds(songIds: List<String>): List<Song> =
         songIds.distinct().chunked(SQLITE_MAX_BIND_PARAMETERS).flatMap { getSongsByIdsChunk(it) }
 
+    @Transaction
+    @Query("SELECT * FROM album WHERE id IN (:albumIds)")
+    suspend fun getAlbumsByIdsChunk(albumIds: List<String>): List<Album>
+
+    @Transaction
+    suspend fun getAlbumsByIds(albumIds: List<String>): List<Album> =
+        albumIds.distinct().chunked(SQLITE_MAX_BIND_PARAMETERS).flatMap { getAlbumsByIdsChunk(it) }
+
+    @Query("SELECT * FROM song_album_map WHERE albumId IN (:albumIds)")
+    suspend fun getAlbumSongMapsByIdsChunk(albumIds: List<String>): List<SongAlbumMap>
+
+    @Transaction
+    suspend fun getAlbumSongMapsByIds(albumIds: List<String>): List<SongAlbumMap> =
+        albumIds.distinct().chunked(SQLITE_MAX_BIND_PARAMETERS).flatMap { getAlbumSongMapsByIdsChunk(it) }
+
     @Query("SELECT * FROM song WHERE id IN (:ids)")
     suspend fun songEntitiesByIds(ids: List<String>): List<SongEntity>
 
@@ -568,6 +583,9 @@ interface SongDao {
     """,
     )
     fun albumsByPlayTimeAsc(): Flow<List<Album>>
+
+    @Query("SELECT id FROM album WHERE bookmarkedAt IS NOT NULL")
+    fun bookmarkedAlbumIds(): Flow<List<String>>
 
     @Transaction
     @Query(
