@@ -50,13 +50,17 @@ data class PlaybackUiState(
     val playbackResource: PlaybackResource? = null,
     val playbackPitch: Float = 1f,
     val isPitchProcessingAvailable: Boolean = true,
+    val canExtendQueue: Boolean = false,
 ) {
     val currentPlaybackResource: PlaybackResource?
         get() = playbackResource?.takeIf { it.videoId == currentSong?.id }
 
     fun canSkipNext(allowSuggestions: Boolean = true): Boolean =
         currentQueueIndex in queue.indices &&
-            (currentQueueIndex < queue.lastIndex || repeatMode == RepeatMode.ALL || (allowSuggestions && suggestedTracks.isNotEmpty()))
+            (
+                currentQueueIndex < queue.lastIndex || repeatMode == RepeatMode.ALL || canExtendQueue ||
+                    (allowSuggestions && suggestedTracks.isNotEmpty())
+            )
 
     val canSkipPrevious: Boolean
         get() =
@@ -71,6 +75,9 @@ interface PlaybackController {
     val bufferedPositionFlow: StateFlow<Long>? get() = null
     val wrappedSoundtrackAllowed: Flow<Boolean> get() = flowOf(false)
     val playbackVolume: StateFlow<Float>? get() = null
+
+    fun setPlaybackVolume(volume: Float) = Unit
+
     val playbackCommandGeneration: Long get() = 0L
     val playbackCommands: Flow<Long> get() = flowOf(0L)
     val listState: Flow<PlaybackListState> get() = presentationState.listStates()
@@ -79,6 +86,7 @@ interface PlaybackController {
     val canSkipPrevious: Boolean get() = state.value.canSkipPrevious
     val supportsVideoPlayback: Boolean get() = true
     val supportsCasting: Boolean get() = true
+    val castingRequiresForeground: Boolean get() = false
     val explicitPlaybackGeneration: Long get() = 0L
     val playbackReplacementGeneration: Long get() = explicitPlaybackGeneration
 
@@ -190,7 +198,12 @@ interface PlaybackController {
 
     fun removeQueueItems(indices: Set<Int>): QueueRemoval? = null
 
+    /** Non-null when the controller owns the active Undo batch. */
+    fun pendingQueueRemovals(): List<QueueRemoval>? = null
+
     fun restoreQueueItems(removals: List<QueueRemoval>) = Unit
+
+    fun discardQueueUndo(removals: List<QueueRemoval>) = Unit
 
     fun moveQueueItem(
         from: Int,
@@ -220,6 +233,8 @@ interface PlaybackController {
     fun setVideoMode(wantVideo: Boolean) = Unit
 
     fun reportVideoPlaybackFailure() = setVideoMode(false)
+
+    val addManualCastDevice: ((String) -> Unit)? get() = null
 
     fun startCastDiscovery() = Unit
 
