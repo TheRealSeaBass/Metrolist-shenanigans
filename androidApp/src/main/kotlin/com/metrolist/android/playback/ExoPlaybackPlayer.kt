@@ -81,6 +81,8 @@ import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
 import com.metrolist.shared.playback.ffmpeg.SabrInputStream
 import com.metrolist.shared.playback.findPlaybackHttpStatusCode
+import com.metrolist.shared.playback.playbackCrossfadeGains
+import com.metrolist.shared.playback.playbackCrossfadeProgress
 import com.metrolist.shared.playback.playbackFailureCategoryFromSabr
 import com.metrolist.shared.playback.playbackNormalizationGain
 import com.metrolist.shared.playback.playbackOutputGain
@@ -112,6 +114,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -123,6 +126,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
@@ -143,6 +147,8 @@ private const val SWITCH_READY_BUFFER_MS = 500L
 private const val SWITCH_RETARGET_THRESHOLD_MS = 100L
 private const val MAX_SWITCH_RETARGETS = 3
 private const val STATE_UPDATE_INTERVAL_MS = 100L
+private const val FADE_OUT_UPDATE_INTERVAL_MS = 20L
+private const val FADE_OUT_STALL_TIMEOUT_MS = 1_000L
 
 internal fun queuePlaybackSongToRetry(
     selectedSong: SongItem?,
@@ -163,19 +169,20 @@ internal fun queuePlaybackRequestFlow() =
 
 internal class PlaybackTransitionState {
     private val _pending = MutableStateFlow(false)
-    private var queuePending = false
+    private val _queuePending = MutableStateFlow(false)
     private val recoveryIds = mutableSetOf<Long>()
 
     val pending: StateFlow<Boolean> = _pending.asStateFlow()
+    val queuePending: StateFlow<Boolean> = _queuePending.asStateFlow()
     val recovering: Boolean get() = recoveryIds.isNotEmpty()
 
     fun beginQueue() {
-        queuePending = true
+        _queuePending.value = true
         publish()
     }
 
     fun finishQueue() {
-        queuePending = false
+        _queuePending.value = false
         publish()
     }
 
@@ -190,13 +197,13 @@ internal class PlaybackTransitionState {
     }
 
     fun clear() {
-        queuePending = false
+        _queuePending.value = false
         recoveryIds.clear()
         publish()
     }
 
     private fun publish() {
-        _pending.value = queuePending || recoveryIds.isNotEmpty()
+        _pending.value = _queuePending.value || recoveryIds.isNotEmpty()
     }
 }
 
@@ -666,6 +673,92 @@ class ExoPlaybackPlayer(
     private var nextPlayerListener: Player.Listener? = null
     private var nextProgressJob: Job? = null
     private var nextGeneration = 0L
+
+    // The previous main player while it fades out under the promoted incoming track.
+    private class FadingOutPlayer(
+        val player: ExoPlayer,
+        val songId: String?,
+        val reporter: YouTubePlaybackReporter,
+        val instanceId: Long,
+        val resource: PlaybackResource?,
+        val audioSource: SeekableMediaSource?,
+        val startPositionMs: Long,
+        val endPositionMs: Long,
+    ) {
+        var gain = 1f
+        var job: Job? = null
+        var lastProgressPositionMs = startPositionMs
+        var stalledSinceMs: Long? = null
+
+        // Wall time the tail spent playing since promotion; buffering and silence-skip seeks add nothing.
+        private var playedMs = 0L
+        private var playingSinceMs: Long? = null
+
+        // Rendering changes are applied when they happen, so buffering that starts between fade ticks adds nothing.
+        private val renderingListener =
+            object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) = setRendering(isPlaying)
+
+                // The tail gives up audio focus at promotion, so a loss still in flight for that request is not its own;
+                // a real loss reaches the promoted player, which ends the tail.
+                override fun onPlayWhenReadyChanged(
+                    playWhenReady: Boolean,
+                    reason: Int,
+                ) {
+                    if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) player.playWhenReady = true
+                }
+            }
+
+        fun startSampling() {
+            setRendering(player.isPlaying)
+            player.addListener(renderingListener)
+        }
+
+        @Synchronized
+        private fun setRendering(rendering: Boolean) {
+            playedMs()
+            if (!rendering) {
+                playingSinceMs = null
+            } else if (playingSinceMs == null) {
+                playingSinceMs = SystemClock.elapsedRealtime()
+            }
+        }
+
+        /** Played time up to this moment, including the interval since the last tick. */
+        @Synchronized
+        fun playedMs(): Long {
+            val nowMs = SystemClock.elapsedRealtime()
+            playingSinceMs?.let {
+                playedMs += (nowMs - it).coerceAtLeast(0L)
+                playingSinceMs = nowMs
+            }
+            return playedMs
+        }
+
+        @Synchronized
+        fun stopSampling(): Long {
+            player.removeListener(renderingListener)
+            playedMs()
+            playingSinceMs = null
+            return playedMs
+        }
+
+        fun positionMs(): Long = player.currentPosition.coerceAtLeast(0L)
+    }
+
+    // Device Connect toggles reporting off the main thread and reads the tail's reporter.
+    @Volatile
+    private var fadingOut: FadingOutPlayer? = null
+        set(value) {
+            field = value
+            fadingOutSongIdState.value = value?.songId
+        }
+    private val fadingOutSongIdState = MutableStateFlow<String?>(null)
+    override val fadingOutSongId: StateFlow<String?> = fadingOutSongIdState.asStateFlow()
+
+    override fun fadingOutPlayedSampler(songId: String): (() -> Long)? =
+        fadingOut?.takeIf { it.songId == songId }?.let { tail -> tail::playedMs }
+
     private var requestCounter = 0L
     private var repeatOneEnabled = false
     private val _repeatLoopCount = MutableStateFlow(0L)
@@ -707,6 +800,8 @@ class ExoPlaybackPlayer(
 
     override fun setExternalReportingEnabled(enabled: Boolean) {
         playbackReporter.setReportingEnabled(enabled)
+        // A fading-out song was current until promotion, so it stops reporting along with the current one.
+        fadingOut?.reporter?.setReportingEnabled(enabled)
     }
 
     override val wantsPlaybackState: StateFlow<Boolean> = _wantsPlayback.asStateFlow()
@@ -720,11 +815,18 @@ class ExoPlaybackPlayer(
         get() = nextPlayer?.duration?.takeIf { it >= 0L } ?: 0L
     override val isNextPlaybackRendering: Boolean
         get() = nextPlayer?.isPlaying == true
+    override val canFadeOutAfterPromotion: Boolean
+        get() =
+            nextPlaylistIndex == C.INDEX_UNSET &&
+                !Settings.shared.videoViewerVisible &&
+                activeVideoSource == null && activeVideoSurface == null &&
+                nextVideoSource == null && nextResource?.hasVideo != true
     override val bufferedPosition: StateFlow<Long> = _bufferedPosition.asStateFlow()
     override val duration: StateFlow<Long> = _duration.asStateFlow()
     override val currentPlaybackResource: StateFlow<PlaybackResource?> = _currentPlaybackResource.asStateFlow()
     override val playbackStateFlow: StateFlow<Int> = _playbackState.asStateFlow()
     override val playbackTransitionPending: StateFlow<Boolean> = playbackTransitions.pending
+    override val queueRequestPending: StateFlow<Boolean> = playbackTransitions.queuePending
     override val songQueue: StateFlow<List<SongItem>> = queue.songs
     override val queueSnapshots: StateFlow<MusicQueueSnapshot> = queue.snapshots
     override val queueState = queue.state
@@ -1163,6 +1265,7 @@ class ExoPlaybackPlayer(
     override fun pause() {
         onPlaybackCommand()
         logCommand("pause")
+        finishFadingOut()
         exo.pause()
         if (nextStarted) nextPlayer?.pause()
         maybeRecoverAudioOutput(userAction = AudioOutputUserAction.PAUSE)
@@ -1189,6 +1292,7 @@ class ExoPlaybackPlayer(
         displayVolumeState.value = _volume.value
         requestCounter++
         playbackTransitions.clear()
+        finishFadingOut()
         cancelNextInternal()
         val stoppedInstance = currentInstance
         val stoppedPosition = exo.currentPosition.coerceAtLeast(0L)
@@ -1237,6 +1341,7 @@ class ExoPlaybackPlayer(
         if (currentSong.value?.isLive == true) return
         if (finishTransitionAt?.invoke(position.coerceAtLeast(0L)) == true) return
         onPlaybackCommand()
+        finishFadingOut()
         if (nextStarted) cancelNextInternal()
         val target = position.coerceAtLeast(0L)
         recordSeek(exo, target, source)
@@ -1347,6 +1452,7 @@ class ExoPlaybackPlayer(
         val parameters = PlaybackParameters(_playbackSpeed.value, _playbackPitch.value)
         setPlaybackParameters(exo, parameters.withAutomixTempo(currentAutomixTempo()))
         nextPlayer?.let { setPlaybackParameters(it, parameters.withAutomixTempo(nextTempo)) }
+        fadingOut?.player?.playbackParameters = parameters
     }
 
     private fun currentAutomixTempo(): Float = if (currentTempoInstance == currentInstance) currentTempo else 1f
@@ -1666,6 +1772,7 @@ class ExoPlaybackPlayer(
         a2dpMonitor.close()
         requestCounter++
         playbackTransitions.clear()
+        finishFadingOut()
         cancelNextInternal()
         progressJob?.cancel()
         val stoppedInstance = currentInstance
@@ -2171,7 +2278,8 @@ class ExoPlaybackPlayer(
         resource: PlaybackResource,
         song: SongItem?,
         transitionGain: Float,
-    ): Boolean = swapToPreloaded(token, resource, song, transitionGain)
+        fadeOutEndPositionMs: Long?,
+    ): Boolean = swapToPreloaded(token, resource, song, transitionGain, fadeOutEndPositionMs)
 
     override fun cancelNext() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -2308,6 +2416,16 @@ class ExoPlaybackPlayer(
                     sleepTimerGain,
                     nextTransitionGain,
                     nextResource.normalizationGain().coerceAtMost(1f),
+                )
+        }
+        fadingOut?.let { tail ->
+            normalizationProcessors[tail.player]?.resource = tail.resource
+            tail.player.volume =
+                playbackOutputGain(
+                    effectivePlaybackVolume(_volume.value, audioOutputEnabled),
+                    sleepTimerGain,
+                    tail.gain,
+                    tail.resource.normalizationGain().coerceAtMost(1f),
                 )
         }
     }
@@ -2487,7 +2605,8 @@ class ExoPlaybackPlayer(
             },
             releasePlayer = { candidate?.let(::releasePlayer) },
         )
-        if (!preserveTransitionGain) transitionGain = 1f
+        // An outgoing tail owns the promoted track's gain until it finishes.
+        if (!preserveTransitionGain && fadingOut == null) transitionGain = 1f
         nextTransitionGain = 0f
         silenceSupport[exo]?.automix?.lowCutHz = 0f
         if (isPlayingPreload) restoreCurrentPlaylistItem(restorePositionMs)
@@ -2531,7 +2650,9 @@ class ExoPlaybackPlayer(
         resource: PlaybackResource,
         playbackSong: SongItem?,
         initialTransitionGain: Float,
+        fadeOutEndPositionMs: Long? = null,
     ): Boolean {
+        finishFadingOut()
         val playlistIndex = nextPlaylistIndex
         val usesPlaylist = playlistIndex != C.INDEX_UNSET
         val candidate = if (usesPlaylist) exo else nextPlayer ?: return false
@@ -2565,6 +2686,7 @@ class ExoPlaybackPlayer(
         val previousInstance = currentInstance
         val previousPosition = nextPlaylistPreviousPositionMs ?: previous.currentPosition.coerceAtLeast(0L)
         val shouldPlay = previous.playWhenReady
+        val keepOutgoingTail = fadeOutEndPositionMs != null && canFadeOutAfterPromotion && previous.isPlaying
         if (usesPlaylist) {
             if (candidate.currentMediaItemIndex != playlistIndex) candidate.seekTo(playlistIndex, 0L)
         } else {
@@ -2579,8 +2701,24 @@ class ExoPlaybackPlayer(
         candidate.repeatMode = if (repeatOneEnabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         sharedAudioSessionId = candidate.audioSessionId
         if (!usesPlaylist) offloadSleepStallTracker.reset()
-        sabrPlaybackCache.release(activeAudioSource)
-        activeAudioSource?.closePlaybackSource()
+        val outgoingAudioSource = activeAudioSource
+        // Snapshot the outgoing cache entry before the incoming track takes ownership; the tail keeps its source open.
+        sabrPlaybackCache.release(outgoingAudioSource)
+        if (keepOutgoingTail) {
+            fadingOut =
+                FadingOutPlayer(
+                    player = previous,
+                    songId = currentSongValue?.id,
+                    reporter = previousReporter,
+                    instanceId = previousInstance,
+                    resource = currentResource,
+                    audioSource = outgoingAudioSource,
+                    startPositionMs = previousPosition,
+                    endPositionMs = requireNotNull(fadeOutEndPositionMs),
+                ).also(FadingOutPlayer::startSampling)
+        } else {
+            outgoingAudioSource?.closePlaybackSource()
+        }
         activeVideoSource?.closePlaybackSource()
         activeAudioSource = nextAudioSource
         activeVideoSource = nextVideoSource
@@ -2630,7 +2768,8 @@ class ExoPlaybackPlayer(
         if (!usesPlaylist) attachPlayerListeners(candidate)
         setVideoTrackEnabled(candidate, activeVideoSurface != null)
         applyVideoSurface(candidate, activeVideoSurface)
-        transitionGain = initialTransitionGain.coerceIn(0f, 1f)
+        // Without a retained tail nothing would ramp the incoming gain, so it starts at full volume.
+        transitionGain = if (fadeOutEndPositionMs != null && !keepOutgoingTail) 1f else initialTransitionGain.coerceIn(0f, 1f)
         nextTransitionGain = 0f
         if (usesPlaylist) {
             removeFinishedPlaylistItems()
@@ -2638,8 +2777,13 @@ class ExoPlaybackPlayer(
         } else {
             transferPlaybackAudioFocus(
                 retirePrimary = {
-                    previous.playWhenReady = false
-                    releasePlayer(previous)
+                    if (keepOutgoingTail) {
+                        // The tail keeps playing without audio focus so the promoted player can take it.
+                        previous.setAudioAttributes(playbackAudioAttributes, false)
+                    } else {
+                        previous.playWhenReady = false
+                        releasePlayer(previous)
+                    }
                 },
                 enablePromotedPlayer = {
                     applyPlaybackGains()
@@ -2677,9 +2821,72 @@ class ExoPlaybackPlayer(
                     "playWhenReady" to candidate.playWhenReady.toString(),
                 ),
         )
-        if (previousInstance > 0L) previousReporter.onPlaybackStopped(previousInstance, previousPosition)
-        retirePlaybackReporter(previousReporter)
+        val tail = fadingOut
+        if (tail != null) {
+            tail.job = scope.launch { runFadeOut(tail) }
+        } else {
+            if (previousInstance > 0L) previousReporter.onPlaybackStopped(previousInstance, previousPosition)
+            retirePlaybackReporter(previousReporter)
+        }
         return true
+    }
+
+    // Runs on the outgoing player's own clock so the fade still completes if the promoted player buffers.
+    private suspend fun runFadeOut(tail: FadingOutPlayer) {
+        while (currentCoroutineContext().isActive && fadingOut === tail) {
+            val promotedHeld = !exo.playWhenReady || exo.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+            val tailStopped = !tail.player.isPlaying
+            val nowMs = SystemClock.elapsedRealtime()
+            val tailPositionMs = tail.positionMs()
+            tail.audioSource?.updatePlaybackPosition(tailPositionMs)
+            if (tailPositionMs > tail.lastProgressPositionMs) {
+                tail.lastProgressPositionMs = tailPositionMs
+                tail.stalledSinceMs = null
+            } else if (tail.stalledSinceMs == null) {
+                tail.stalledSinceMs = nowMs
+            }
+            // A tail that stops advancing would hold the promoted track at reduced gain, so it ends after a short stall.
+            val tailStalled = tail.stalledSinceMs?.let { nowMs - it >= FADE_OUT_STALL_TIMEOUT_MS } == true
+            val progress =
+                playbackCrossfadeProgress(
+                    tail.startPositionMs,
+                    tail.endPositionMs,
+                    tailPositionMs,
+                    outgoingHasEnded = tail.player.playbackState == Player.STATE_ENDED,
+                )
+            if (promotedHeld || tailStopped || tailStalled || progress >= 1f) {
+                finishFadingOut()
+                return
+            }
+            val (outgoingGain, incomingGain) = playbackCrossfadeGains(progress, Settings.shared.crossfadeCurve)
+            tail.gain = outgoingGain
+            transitionGain = incomingGain
+            applyPlaybackGains()
+            tail.reporter.onPlaybackSample(
+                playbackInstanceId = tail.instanceId,
+                resource = tail.resource,
+                positionMs = tailPositionMs,
+                isRendering = tail.player.isPlaying,
+                wantsPlayback = tail.player.playWhenReady,
+                playbackSpeed = _playbackSpeed.value,
+            )
+            delay(FADE_OUT_UPDATE_INTERVAL_MS)
+        }
+    }
+
+    private fun finishFadingOut() {
+        val tail = fadingOut ?: return
+        // The cache entry was snapshotted at promotion; the fade-out time and a download finished during it still count.
+        sabrPlaybackCache.completeReleased(tail.audioSource, tail.stopSampling())
+        fadingOut = null
+        tail.job?.cancel()
+        if (tail.instanceId > 0L) tail.reporter.onPlaybackStopped(tail.instanceId, tail.positionMs())
+        retirePlaybackReporter(tail.reporter)
+        tail.player.playWhenReady = false
+        releasePlayer(tail.player)
+        tail.audioSource?.closePlaybackSource()
+        transitionGain = 1f
+        applyPlaybackGains()
     }
 
     override fun invalidateActiveStreamForNetworkChange() {
@@ -2755,6 +2962,7 @@ class ExoPlaybackPlayer(
         seekSource: PlaybackSeekSource?,
     ): Boolean =
         withContext(Dispatchers.Main.immediate) {
+            finishFadingOut()
             Timber.tag(MUSIC_VIDEO_TAG).d(
                 "prepare requested player=%s videoId=%s positionMs=%d resume=%s recoveryInstance=%s replaceQueueItem=%s %s",
                 playerId(),
@@ -3476,6 +3684,7 @@ class ExoPlaybackPlayer(
         backward: Boolean = false,
     ) {
         song ?: return
+        finishFadingOut()
         cancelNextInternal()
         val startPositionMs = positionMs.coerceAtLeast(0L)
         requestCounter++
@@ -3662,6 +3871,8 @@ class ExoPlaybackPlayer(
         val completedInstance = currentInstance
         val completedReporter = playbackReporter
         lastEofInstance = completedInstance
+        // The promoted track can end before the outgoing tail does, so silence the tail before reporting the end.
+        finishFadingOut()
         startPreloadedNextAtEof?.invoke(completedInstance)
         completedReporter.onPlaybackEnded(completedInstance, positionMs)
         onEOFPlaybackInstanceState.tryEmit(completedInstance)
@@ -4166,8 +4377,13 @@ private fun buildAudioMediaSource(
             resource.isSabr -> "metrolist://sabr/${resource.videoId}"
             else -> resource.url
         }
+    val audioFactory =
+        DataSource.Factory {
+            val source = factory.createDataSource()
+            if (source is SeekableMediaDataSource || resource.clientName == "local") BufferedAudioDataSource(source) else source
+        }
     return buildStreamingMediaSource(
-        factory,
+        audioFactory,
         mediaUri,
         resource.mimeType,
         keepBufferDuringNetworkRecovery = true,
@@ -4472,6 +4688,40 @@ private fun resourceSummary(resource: PlaybackResource): String =
         "videoItag=${resource.videoItag} videoMime=${resource.videoMimeType} videoCodec=${resource.videoCodecs} " +
         "videoSize=${resource.videoWidth}x${resource.videoHeight} videoBitrate=${resource.videoBitrate} " +
         "availableHeights=${resource.availableVideoHeights}"
+
+// WebM extractors read headers a byte at a time. Avoid a file read or chunk lock for each field.
+private class BufferedAudioDataSource(
+    private val upstream: DataSource,
+) : DataSource by upstream {
+    private val bytes = ByteArray(DEFAULT_BUFFER_SIZE)
+    private var position = 0
+    private var limit = 0
+
+    override fun open(dataSpec: DataSpec): Long {
+        position = 0
+        limit = 0
+        return upstream.open(dataSpec)
+    }
+
+    override fun read(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int {
+        if (length == 0) return 0
+        if (position == limit) {
+            if (length >= bytes.size) return upstream.read(buffer, offset, length)
+            val count = upstream.read(bytes, 0, bytes.size)
+            if (count == C.RESULT_END_OF_INPUT) return count
+            position = 0
+            limit = count
+        }
+        val count = minOf(length, limit - position)
+        bytes.copyInto(buffer, offset, position, position + count)
+        position += count
+        return count
+    }
+}
 
 private class SeekableMediaDataSource(
     private val source: SeekableMediaSource,

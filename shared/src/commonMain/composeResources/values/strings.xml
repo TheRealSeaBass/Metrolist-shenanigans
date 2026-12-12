@@ -345,7 +345,6 @@
     <string name="sleep_timer_separator" translatable="false">:</string>
     <string name="sleep_timer_hour">Hour</string>
     <string name="sleep_timer_minute">Minute</string>
-    <string name="sleep_timer_advanced_options">Advanced options</string>
     <string name="sleep_timer_finish_current_song">Stop timer at end of current song when timer ends</string>
     <string name="sleep_timer_set_default">Set as default</string>
     <!-- Translators: Error message about unknown in the multiple app screens. -->
@@ -1997,6 +1996,10 @@
     <string name="device_connect_device_type_and_model">%1$s · %2$s</string>
     <string name="device_connect_picker_title">Connect to a device</string>
     <string name="device_connect_available">Available</string>
+    <string name="device_connect_server_port_label">Fixed server port</string>
+    <string name="device_connect_server_port_hint">Enter 1024 to 65535 or 0 for auto.</string>
+    <string name="device_connect_server_port_auto">Auto (random)</string>
+    <string name="device_connect_server_port_auto_active">Auto (%1$d)</string>
 
     <!-- Crash report -->
     <!-- Translators: Message explaining upload disclosure in the crash reporting. -->

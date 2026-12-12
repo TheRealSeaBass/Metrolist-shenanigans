@@ -24,7 +24,11 @@ Android downloads allow up to three resource attempts. HTTP rejections reach the
 
 Android retries cancellation from an individual stream request while the download worker remains active. Exhausted attempts mark the song failed and let the queue continue. Pause and Cancel also interrupt pending stream resolution. The application event log records download starts and failures.
 
-The Android download queue asks for confirmation before Cancel all stops pending downloads. Dismissing the dialog leaves the queue running. Completed downloads are kept.
+Playlist download subscriptions and download queues stay on each device. Restoring an older backup ignores its subscriptions and keeps any already on the destination.
+
+On Android, Cancel all in the notification or download queue stops pending downloads and their playlist subscriptions. The queue asks for confirmation first. Dismissing the dialog leaves the queue running. Stop downloading in a partially downloaded playlist keeps completed files and requests shared with other playlists or queued separately. Requests saved before the app recorded their source are treated as separate downloads.
+
+Android remembers which playlists requested a failed song across later download batches. Earlier failures stay out of the current progress and notification counts. If another playlist retries the song, stopping that playlist leaves the original request intact.
 
 Desktop saves audio before fetching optional artwork. If saving the artwork path fails with an I/O error, it logs a warning, retains the completed audio and its previous catalog entry, and attempts to delete the unreferenced thumbnail. Cancellation still stops enrichment and runs its cleanup.
 
@@ -35,6 +39,8 @@ Android repairs missing downloaded artwork at startup and when connectivity retu
 Desktop saves pending song requests before starting transfers. On restart, interrupted requests resume through the normal bounded retry path. Failed requests retain their Retry and Dismiss actions across restart only if they were saved; unsaved failures exist only in memory. Completed songs remain in the download catalog. Stop, Dismiss and removal clear the saved requests when their writes succeed. Stop still cancels work in the current process when writes fail, but requests may return after restart if both the queue rewrite and stopped-ID save fail. This preserves batch progress; an interrupted song's partial audio still downloads again from the beginning.
 
 If the desktop queue JSON is malformed, the app preserves it as a unique `download-queue-unreadable-*.json` file beside the queue and logs the filename before starting a fresh queue. Failed reads or failed preservation still block queue changes.
+
+If desktop cannot decode `downloads.json`, it saves the original bytes beside the catalog as `downloads-unreadable-*.json` before rewriting it. A retry reuses a byte-for-byte match. Recovery skips invalid records and keeps complete entries up to the first syntax error. It leaves audio files untouched. If the catalog cannot be read or backed up, changes stay blocked until a retry succeeds. The first successful load checks which songs already have audio so queued requests can skip them.
 
 Android song-mode playback, preloading and returning from video mode keep the selected recording when its cached or downloaded audio is available, skipping the online counterpart lookup so cached playback starts immediately. Users can still switch between Video and Song mode manually.
 
