@@ -173,7 +173,7 @@ Touch windows at least 600 dp wide and 320 dp tall use the two-pane player when 
 
 The portrait player moves one animated album-cover renderer between the artwork and lyrics thumbnail inside the shared element. Static and animated artwork keep the same bounds transition. Lyrics thumbnails use `ComponentShapes.SmallThumbnailShape`, and lyrics action buttons have transparent containers. The collapsed phone queue toolbar keeps its drag and tap region without a visible handle.
 
-The sleep timer uses a fixed-size dialog window on touch platforms. Its surface fills the available width with 24 dp margins, up to 560 dp, and follows predictive Back. Advanced options keep the theme spatial and fade animations inside the window. TV keeps its previous dialog width.
+The sleep timer uses a fixed-size dialog window on touch platforms. Its surface fills the available width with 24 dp margins, up to 560 dp, and follows predictive Back. The timer shows both options below the wheels. After you save, the button reads **Saved** until you change the duration or either option. TV keeps its previous dialog width.
 
 Landscape queues use the same sheet state and vertical motion as portrait, docked to the end side at up to 480 dp and half the window width. The player stays interactive in the remaining space. Narrow panes show lyrics above the controls.
 
@@ -445,6 +445,8 @@ The database uses [Room 3](https://developer.android.com/jetpack/androidx/releas
 
 Schema 67 stores complete remote playlist headers, including creator names, channel links, avatars, views and runtime. Older snapshots fetch once to fill the missing header before reuse. Android finishes this refresh without scrolling when all songs were already stored, and keeps the old snapshot if a page fails. Cached Android playlists use every stored song when computing total runtime.
 
+Schema 70 stores the device's UTC offset with each local play in `event.utcOffsetMinutes`. Statistics and Wrapped use the current time zone to select plays and match them across sources. They show the recorded local hour and day unless that day falls outside the selected period. In that case, they keep the recorded hour and use the date in the current time zone. Older plays, YouTube history, imports and Last.fm scrobbles have no recorded offset and use the current time zone.
+
 Pending scrobbles are rows in `pending_scrobble`. The first queue operation migrates valid entries from `pendingScrobblesJson` and clears it only after the insert succeeds; malformed entries move to `corruptPendingScrobblesJson`. Acknowledging a submission deletes only its row.
 
 Preserve duplicate queue occurrences and revision-bound checkpoints. Commit the full queue before its position checkpoint so interrupted writes cannot combine different queues. Desktop checkpoints map video positions back to the queued audio timeline. Queue Undo belongs to the queue session that produced it; replacement queues and persisted restores invalidate it.
@@ -517,9 +519,11 @@ Queue transitions and preloading prefer downloaded or cached audio, matching man
 
 ## Android music widgets
 
-The music player defaults to 4x2 cells with a 250x110 dp fallback and a 2:1 preview. Shorter placements keep metadata beside the four controls when possible and drop the cover first; smaller ones use the controls-only and square variants. A three-column placement can shrink to 180 dp and uses artwork, metadata, Like and Play/Pause with 48 dp touch targets. Wider short placements retain the four controls and the action label. Short rows use icon controls when scaled metadata does not fit; at the default font scale, compact and wide rows switch to controls-only below 40 dp and drop the progress bar, then the artist line, when the row is too short for them. Compact rows narrower than 190 dp hide Previous and Next and keep metadata and Play/Pause, with artwork when the width allows it. Layout selection uses available dp and font scale, with size-specific RemoteViews on Android 12+ and portrait/landscape layouts before that. Keep existing widget IDs and actions valid.
+The Music player defaults to 4x2 cells and Expressive defaults to 2x2. Both can shrink to 48x48 dp. Below 110 dp wide, they show Play/Pause alone until the height reaches 110 dp, then stack Previous, Play/Pause and Next. Expressive uses the horizontal controls pill in short, wide placements and restores its artwork when both dimensions reach 110 dp.
 
-Turntable requests a fixed 2x2 placement with 110 dp minimums and draws artwork and controls in a centered square. Recognizer requests 4x1 cells with a 250x40 dp fallback; its card wraps its content so taller hosts do not stretch it, and narrow hosts get the mic-only variant.
+Music chooses its larger layouts by available space and font scale. At the default font scale, rows below 40 dp show only controls. Compact rows hide progress first, then the artist as height decreases. When metadata fits but the row is narrower than 190 dp, it keeps Play/Pause and drops the skip buttons. Android 12+ receives a layout per reported size. Older versions get portrait and landscape layouts.
+
+Turntable starts at 2x2 with a 110 dp minimum on each axis. Resizing keeps its artwork and controls in a centered square. Recognizer requests 4x1 cells with a 250x40 dp fallback; its card wraps its content so taller hosts do not stretch it, and narrow hosts get the mic-only variant.
 
 Music layouts order Previous, Play/Pause, Next and Like. Play/Pause shows a localized label and follows requested playback during buffering. Colors come from a Material 3 Tonal Spot scheme of the cached album art, else the system Material You scheme: primary for Play/Pause, secondary for Previous, Next and unselected Like, tertiary for selected Like. Android 12+ publications carry light and dark colors. Before Android 12, missing artwork uses the day/night XML colors, and tintable ImageViews keep background shapes without the Android 12 tint APIs. Turntable, playlist and recognizer colors come from `androidApp/src/main/res/values*/widget_colors.xml`.
 

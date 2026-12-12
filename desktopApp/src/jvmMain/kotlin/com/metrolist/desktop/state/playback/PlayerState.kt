@@ -128,8 +128,10 @@ import com.metrolist.shared.youtube.playback.toPlaybackLogDetails
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -749,6 +751,8 @@ object PlayerState {
 
     suspend fun release() {
         withContext(Dispatchers.Main) {
+            // A fading-out song's scrobble is queued before the scope that would finish it is cancelled.
+            scrobbleManager.finishFadingOutSession()
             runCatching { finalizeHistory(close = true) }.exceptionOrNull()?.let {
                 Logger.e("PlayerState", "Failed to record final listening session", it)
             }
@@ -864,6 +868,10 @@ object PlayerState {
             fetch = { fetchPlaybackResource(it) },
             onSongChanged = { song, resource, previousSongId ->
                 if (previousSongId == song.id && externalReportingEnabled) {
+                    // A repeated song fading into itself still keeps its outgoing occurrence's session.
+                    player.fadingOutSongId.value?.takeIf { it == song.id }?.let {
+                        player.fadingOutPlayedSampler(it)?.let { playedMs -> scrobbleManager.detachFadingOutSession(it, playedMs) }
+                    }
                     scrobbleManager.onPlayerStateChanged(player.isPlaying.value, song, newPlayback = true)
                 }
                 updateCurrentTrack(song, startArtworkFetch = true)
@@ -2012,8 +2020,9 @@ object PlayerState {
             var handledEndGeneration: Long? = null
             var checkpointSeekGeneration: Long? = null
             combine(castManager.state, playbackTransitions.pendingState) { _, _ -> castManager.state.value }.collect { castState ->
+                val disconnected = wasConnected && !castState.isConnected
                 val connectionLost =
-                    wasConnected && !castState.isConnected &&
+                    disconnected &&
                         (castState.error != null || !Settings.shared.castEnabled) &&
                         castPlayback.shouldResumeAfterDisconnect(castState)
                 if (castState.isConnected && !wasConnected && sleepTimerGain < 1f) applySleepTimerGain(sleepTimerGain)
@@ -2024,9 +2033,12 @@ object PlayerState {
                 if (!castState.isConnected) {
                     handledEndGeneration = null
                     castTimerVolume.setGain(castState, 1f)
+                    // The local isPlaying collector ignores changes while casting, so resync history from the local player.
+                    if (disconnected) history.onPlayingChanged(player.isPlaying.value)
                 }
                 if (castState.isConnected) {
                     isPlaying = castState.isPlaying
+                    history.onPlayingChanged(castState.isActivelyPlaying)
                     playbackPosition.value = castState.positionMs
                     playbackDuration.value = castState.durationMs
                     progress =
@@ -2081,6 +2093,26 @@ object PlayerState {
         }
         scope.launch {
             snapshotFlow { Settings.shared.pauseListenHistory }.collect(history::onHistoryPausedChanged)
+        }
+        scope.launch {
+            player.fadingOutSongId.collect {
+                if (it != null) return@collect
+                // Both finished sessions are taken at once and the write runs apart, so this collector
+                // never suspends and cannot miss a later completion.
+                scrobbleManager.finishFadingOutSession()
+                history.takeTail()?.let { tail ->
+                    scope.launch(start = CoroutineStart.ATOMIC) {
+                        try {
+                            recordHistoryTail(tail)
+                            refreshHistory()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Logger.e("PlayerState", "Failed to record the outgoing song's listening session", error)
+                        }
+                    }
+                }
+            }
         }
         scope.launch {
             player.isPlaying.collectLatest {
@@ -2212,7 +2244,12 @@ object PlayerState {
             combine(player.isPlaying, player.currentSong) { playing, song ->
                 playing to song
             }.collectLatest { (playing, song) ->
-                if (externalReportingEnabled) scrobbleManager.onPlayerStateChanged(playing, song)
+                if (externalReportingEnabled) {
+                    player.fadingOutSongId.value?.takeIf { it != song?.id }?.let {
+                        player.fadingOutPlayedSampler(it)?.let { playedMs -> scrobbleManager.detachFadingOutSession(it, playedMs) }
+                    }
+                    scrobbleManager.onPlayerStateChanged(playing, song)
+                }
                 if (playing && song != null) {
                     player.currentPlaybackResource.value
                         ?.takeIf { it.videoId == song.id }
@@ -3705,6 +3742,7 @@ object PlayerState {
         positionMs: Long = 0L,
         resource: PlaybackResource? = null,
         canCommit: () -> Boolean = { true },
+        onLoaded: suspend () -> Unit = {},
     ): Boolean {
         return when (
             castPlayback.replaceTrack(song, positionMs, startPlaying, resource) {
@@ -3727,6 +3765,7 @@ object PlayerState {
                 pendingResumePosition = null
                 isPlaybackResolving = false
                 playbackTransitions.finish(generation)
+                onLoaded()
                 true
             }
         }
@@ -3745,7 +3784,18 @@ object PlayerState {
             if (!isCurrentPlaybackTransition(generation)) return
             pendingResumePosition = song.id to (position ?: 0L)
             handedOff = true
-            if (playCastTrack(song, generation, startPlaying, position ?: 0L, resource)) return
+            // The song observer only closes a play when the song ID changes, so a duplicate queue entry closes it here.
+            if (playCastTrack(
+                    song,
+                    generation,
+                    startPlaying,
+                    position ?: 0L,
+                    resource,
+                    onLoaded = { if (previousSongId == song.id) finalizeHistory(nextSong = song) },
+                )
+            ) {
+                return
+            }
             val localResource =
                 if (resource.isCastTemporaryFile()) {
                     var fallbackFailure: Throwable? = null
@@ -3882,7 +3932,16 @@ object PlayerState {
                     )
                 if (decision.action == PlaybackQueueAction.REPLAY_CURRENT) {
                     val replaySong = decision.song ?: return@launch
-                    if (playCastTrack(replaySong, generation, startPlaying)) return@launch
+                    // The song ID does not change on a replay, so the song observer cannot close the previous play.
+                    if (playCastTrack(
+                            replaySong,
+                            generation,
+                            startPlaying,
+                            onLoaded = { finalizeHistory(nextSong = replaySong) },
+                        )
+                    ) {
+                        return@launch
+                    }
                     val resource = withContext(Dispatchers.IO) { fetchSelectedPlaybackResource(replaySong, generation) }
                     if (resource != null && isCurrentPlaybackTransition(generation)) {
                         withContext(Dispatchers.IO) {
@@ -5011,7 +5070,7 @@ object PlayerState {
 
     internal fun resetPlaybackTimeTracking(song: SongItem?) {
         history.reset(song?.id, song)
-        history.onPlayingChanged(player.isPlaying.value)
+        history.onPlayingChanged(isPlaybackActive())
     }
 
     private fun scheduleAutomaticCache(
@@ -5062,13 +5121,30 @@ object PlayerState {
     ) {
         history.finalizeSession(
             nextSong = nextSong,
-            isPlaying = nextSong != null && player.isPlaying.value,
+            isPlaying = ::isPlaybackActive,
             reportingEnabled = externalReportingEnabled,
             minDurationMs = (Settings.shared.historyDuration * 1000).toLong(),
             pauseHistory = Settings.shared.pauseListenHistory,
             close = close,
+            tailPlayedMs = history.currentSongId?.takeIf { nextSong != null }?.let(player::fadingOutPlayedSampler),
         )
     }
+
+    // The taken tail has no other owner, so shutdown must not cancel its write.
+    private suspend fun recordHistoryTail(tail: Pair<SongItem, Long>) =
+        withContext(NonCancellable) {
+            history.recordPreviousSong(
+                song = tail.first,
+                elapsedMs = tail.second,
+                reportingEnabled = externalReportingEnabled,
+                minDurationMs = (Settings.shared.historyDuration * 1000).toLong(),
+                pauseHistory = Settings.shared.pauseListenHistory,
+            )
+        }
+
+    // The local player stays paused while a Cast receiver plays.
+    private fun isPlaybackActive(): Boolean =
+        castManager.state.value.let { cast -> if (cast.isConnected) cast.isActivelyPlaying else player.isPlaying.value }
 
     private fun isSongBlocked(songId: String): Boolean = BlockedContent.isSongBlocked(songId)
 
